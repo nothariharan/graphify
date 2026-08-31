@@ -1125,7 +1125,11 @@ def _load_cli_graph(gp: Path):
         raw = dict(raw, links=raw["edges"])
     raw = {**raw, "directed": True}
     raw = dict(raw, nodes=consumed(raw["nodes"]), links=consumed(raw["links"]))
-    return json_graph.node_link_graph(raw, edges="links")
+    G = json_graph.node_link_graph(raw, edges="links")
+    # Let serve._get_trigram_index find its on-disk cache: this path does not go
+    # through serve._read_graph, where the key is normally stashed.
+    G.graph["_graph_path"] = str(gp)
+    return G
 
 
 def _hook_strict_enabled(flag: bool) -> bool:
@@ -2260,6 +2264,11 @@ def dispatch_command(cmd: str) -> None:
             _rows = consumed_graph_rows(dict(_raw, links=_raw.get("links", [])))
             del _raw
             G = json_graph.node_link_graph(_rows, edges="links")
+            # Let serve._get_trigram_index find its on-disk cache. The query
+            # branch builds its own graph and never goes through
+            # serve._read_graph, where the key is normally stashed; without this
+            # the cache key is unresolvable and every query rebuilds the index.
+            G.graph["_graph_path"] = str(gp)
             try:
                 if _legacy_ids:
                     print(
@@ -2635,6 +2644,9 @@ def dispatch_command(cmd: str) -> None:
             if _err or _nid is None:
                 print(_err or f"No node matching '{_label}' found.", file=sys.stderr)
                 sys.exit(EXIT_AMBIGUOUS if _is_ambiguity_refusal(_err) else EXIT_NOT_FOUND)
+        # Let serve._get_trigram_index find its on-disk cache (this path does not
+        # go through serve._read_graph, where the stash normally happens).
+        G.graph["_graph_path"] = str(gp)
         # Ambiguity guard: when both queries resolve to the same node, the
         # shortest path is trivially zero hops, which is almost never what the
         # caller wanted (see bug #828).
@@ -2788,7 +2800,6 @@ def dispatch_command(cmd: str) -> None:
             print(refusal)
             sys.exit(EXIT_AMBIGUOUS if _is_ambiguity_refusal(refusal) else EXIT_NOT_FOUND)
         d = G.nodes[nid]
-        print(f"Node: {d.get('label', nid)}")
         print(f"  ID:        {nid}")
         print(
             f"  Source:    {d.get('source_file', '')} {d.get('source_location', '')}".rstrip()
