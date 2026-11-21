@@ -25,6 +25,13 @@ VERSION = 1
 
 STRUCT_SUFFIX = ".gfy-{shape}-struct.pkl"
 TRIGRAM_SUFFIX = ".gfy-{shape}-tri.pkl"
+SEARCH_SUFFIX = ".gfy-search-{mode}.pkl"
+
+# Resolved path -> (mtime_ns, size, sha256). The stat is re-read every time, so a
+# rewritten graph.json is still noticed; only the re-hash of unchanged bytes is
+# skipped. Without this, loading a graph plus its trigram sidecar hashed the
+# whole file twice in one process (~250 ms each on the 182 MB benchmark graph).
+_SHA_CACHE: dict[str, tuple[int, int, str]] = {}
 
 
 def enabled() -> bool:
@@ -45,6 +52,12 @@ def trigram_path(graph_path, shape: str = "serve") -> Path:
     return p.with_name(p.name + TRIGRAM_SUFFIX.format(shape=shape))
 
 
+def search_path(graph_path, mode: str) -> Path:
+    """The persisted sorted shortest-path graph for one direction mode."""
+    p = Path(graph_path)
+    return p.with_name(p.name + SEARCH_SUFFIX.format(mode=mode))
+
+
 def _sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -53,13 +66,23 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _shared_sha256(path: Path, st) -> str:
+    key = str(path)
+    hit = _SHA_CACHE.get(key)
+    if hit is not None and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+        return hit[2]
+    digest = _sha256(path)
+    _SHA_CACHE[key] = (st.st_mtime_ns, st.st_size, digest)
+    return digest
+
+
 def file_key(graph_path) -> dict:
     """The identity a sidecar is valid for. Raises OSError if the file is gone."""
     p = Path(graph_path)
     st = p.stat()
     key = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "v": VERSION}
     if verify_enabled():
-        key["sha256"] = _sha256(p)
+        key["sha256"] = _shared_sha256(p, st)
     return key
 
 
@@ -165,5 +188,38 @@ def store_trigram(graph_path, idx: dict, shape: str = "serve", fields=None) -> N
             trigram_path(graph_path, shape),
             {"key": key, "ids": idx["ids"], "postings": idx["postings"], "fields": fields},
         )
+    except Exception:
+        pass
+
+
+def load_search_graph(graph_path, mode: str):
+    """The persisted sorted shortest-path graph, or None.
+
+    `mode` is "directed" or "undirected". The graph is a pure function of the
+    nodes and links in graph.json (see serve._path_search_graph), so it shares
+    the same (mtime_ns, size, sha256) key as the structure sidecars: a rebuilt
+    graph.json invalidates it exactly like the graph itself.
+    """
+    if not enabled():
+        return None
+    try:
+        key = file_key(graph_path)
+        blob = _read(search_path(graph_path, mode))
+        if not _valid(blob, key):
+            return None
+        H = blob.get("H")
+        if H is None or H.is_directed() != (mode == "directed"):
+            return None
+        return H
+    except Exception:
+        return None
+
+
+def store_search_graph(graph_path, H, mode: str) -> None:
+    if not enabled():
+        return
+    try:
+        key = file_key(graph_path)
+        _atomic_pickle(search_path(graph_path, mode), {"key": key, "H": H})
     except Exception:
         pass
