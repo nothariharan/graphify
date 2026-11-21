@@ -148,19 +148,22 @@ def load_trigram(graph_path, shape: str = "serve"):
         blob = _read(trigram_path(graph_path, shape))
         if not _valid(blob, key):
             return None
-        return {"ids": blob["ids"], "postings": blob["postings"], "set_cache": {}}
+        out = {"ids": blob["ids"], "postings": blob["postings"], "set_cache": {}}
+        if blob.get("fields") is not None:
+            out["fields"] = blob["fields"]
+        return out
     except Exception:
         return None
 
 
-def store_trigram(graph_path, idx: dict, shape: str = "serve") -> None:
+def store_trigram(graph_path, idx: dict, shape: str = "serve", fields=None) -> None:
     if not enabled():
         return
     try:
         key = file_key(graph_path)
         _atomic_pickle(
             trigram_path(graph_path, shape),
-            {"key": key, "ids": idx["ids"], "postings": idx["postings"]},
+            {"key": key, "ids": idx["ids"], "postings": idx["postings"], "fields": fields},
         )
     except Exception:
         pass

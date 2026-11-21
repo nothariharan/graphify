@@ -954,20 +954,27 @@ def _get_trigram_index(G: nx.Graph) -> dict:
     idx = G.graph.get("_trigram_index")
     if idx is not None:
         return idx
-    idx = _load_trigram_cache(G)
-    if idx is not None:
-        G.graph["_trigram_index"] = idx
-        return idx
     try:
         from graphify import snapshot as _snapshot
         _gp = G.graph.get("_graph_path")
         if _gp:
             idx = _snapshot.load_trigram(_gp, shape="shared")
             if idx is not None:
+                fields = idx.pop("fields", None)
+                if (
+                    isinstance(fields, dict)
+                    and len(fields) == G.number_of_nodes()
+                    and G.graph.get("_node_fields_cache") is None
+                ):
+                    G.graph["_node_fields_cache"] = (G.number_of_nodes(), fields)
                 G.graph["_trigram_index"] = idx
                 return idx
     except Exception:
         pass
+    idx = _load_trigram_cache(G)
+    if idx is not None:
+        G.graph["_trigram_index"] = idx
+        return idx
     ids = list(G.nodes())
     fields = _node_fields(G)
     postings: dict[str, array] = {}
@@ -984,7 +991,7 @@ def _get_trigram_index(G: nx.Graph) -> dict:
         from graphify import snapshot as _snapshot
         _gp = G.graph.get("_graph_path")
         if _gp:
-            _snapshot.store_trigram(_gp, idx, shape="shared")
+            _snapshot.store_trigram(_gp, idx, shape="shared", fields=fields)
     except Exception:
         pass
     G.graph["_trigram_index"] = idx
