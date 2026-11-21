@@ -15,10 +15,8 @@ from pathlib import Path
 import threading
 from typing import NamedTuple
 import networkx as nx
-from networkx.readwrite import json_graph
-from graphify.paths import consumed, read_graph_json
 from graphify.security import sanitize_label, check_graph_file_size_cap, _CONTROL_CHAR_RE
-from graphify.build import _CONFIDENCE_RANK, edge_datas, edge_evidence, has_parallel_links
+from graphify.build import _CONFIDENCE_RANK, edge_datas, edge_evidence
 from graphify.paths import default_graph_json as _default_graph_json, _is_test_path
 
 try:
@@ -55,55 +53,9 @@ def _read_graph(graph_path: str) -> nx.Graph:
     if not resolved.exists():
         raise FileNotFoundError(f"Graph file not found: {resolved}")
     check_graph_file_size_cap(resolved)
-    safe = resolved
-    try:
-        from graphify import snapshot as _snapshot
-        G = _snapshot.load_graph(safe)
-    except Exception:
-        G = None
-    if G is not None:
-        _legacy_hit = bool(G.graph.pop("_legacy_ids", False))
-        _commit = G.graph.get("_built_at_commit")
-    else:
-        data = read_graph_json(safe)
-        if "links" not in data and "edges" in data:
-            data = dict(data, links=data["edges"])
-        # Stash the on-disk logical flag before the load-time override below:
-        # `directed: True` exists only so renderers can recover stored arc
-        # order (#2309); tools that care about logical direction (#2487) must
-        # not mistake the override for graph truth.
-        _logical_directed = bool(data.get("directed", False))
-        data = {**data, "directed": True}
-        # Repair files whose links hold parallel edges while the serialized flag says
-        # otherwise (#4500): older writers restored original_links verbatim while
-        # node_link_data derived "multigraph": false from the simple graph. Forced the
-        # same way "directed" is forced above, so the load keeps every relationship
-        # instead of collapsing parallel edges.
-        if has_parallel_links(data.get("links"), directed=True):
-            data = {**data, "multigraph": True}
-        _legacy_hit = False
-        try:
-            from graphify.build import graph_has_legacy_ids as _legacy
-            from graphify.build import legacy_id_source_prefix as _legacy_prefix
-            _legacy_hit = bool(
-                _legacy(data.get("nodes", []), source_prefix=_legacy_prefix(safe))
-            )
-        except Exception:
-            pass
-        G = json_graph.node_link_graph(
-            dict(data, nodes=consumed(data["nodes"]), links=consumed(data["links"])), edges="links",
-        )
-        G.graph["_logical_directed"] = _logical_directed
-        # node_link_graph drops top-level keys other than data["graph"], so the
-        # build commit export.to_json writes there is stashed by hand (#3354).
-        _commit = data.get("built_at_commit")
-        if isinstance(_commit, str) and _commit.strip():
-            G.graph["_built_at_commit"] = _commit.strip()
-        G.graph["_legacy_ids"] = _legacy_hit
-        try:
-            _snapshot.store_graph(safe, G)
-        except Exception:
-            pass
+    from graphify.load import SERVE, load_graph as _load_shape
+    G = _load_shape(resolved, SERVE)
+    _legacy_hit = bool(G.graph.pop("_legacy_ids", False))
     if _legacy_hit:
         print(
             "[graphify] note: this graph uses the pre-#1504 node-ID scheme; "
@@ -118,10 +70,6 @@ def _read_graph(graph_path: str) -> nx.Graph:
         G.graph["_learning_overlay"] = _llo(resolved)
     except Exception:
         G.graph["_learning_overlay"] = {}
-    # Source path for the on-disk trigram cache key (`_get_trigram_index`).
-    # The index is derived purely from this file, so its mtime and size are
-    # a sufficient generation marker.
-    G.graph["_graph_path"] = str(resolved)
     return G
 
 
@@ -3065,11 +3013,54 @@ def _path_search_graph(G: nx.Graph, undirected: bool) -> nx.Graph:
     like the trigram index: rebuilding it from every edge was nearly all of a
     `shortest_path` call. Only `nx.shortest_path` reads it, and a hot reload
     swaps in a fresh `G`, so a cached graph never outlives its source.
+
+    When G came from a loader shape that kept every stored link (serve, path),
+    the sorted graph is also written beside graph.json by the snapshot sidecar
+    (`GRAPHIFY_SNAPSHOT=1`), because it is a pure function of that file: 1.0 s
+    to build and 0.19 s to unpickle on the 556k-link benchmark graph.
     """
     cache = G.graph.setdefault("_path_search_graphs", {})
     cached = cache.get(undirected)
     if cached is not None:
         return cached
+    H = None
+    snap_key = _path_search_snapshot_key(G)
+    mode = "undirected" if undirected else "directed"
+    if snap_key is not None:
+        try:
+            from graphify import snapshot as _snapshot
+            H = _snapshot.load_search_graph(snap_key, mode)
+        except Exception:
+            H = None
+    if H is None:
+        H = _build_path_search_graph(G, undirected)
+        if snap_key is not None:
+            try:
+                from graphify import snapshot as _snapshot
+                _snapshot.store_search_graph(snap_key, H, mode)
+            except Exception:
+                pass
+    cache[undirected] = H
+    return H
+
+
+def _path_search_snapshot_key(G: nx.Graph) -> str | None:
+    """The graph.json file a persisted search graph may be shared with, or None.
+
+    Only loader shapes that keep every stored link qualify (`load.shares_all_links`):
+    a shape that collapsed parallel links has a different edge multiset, so its
+    sorted graph is not the one on disk. A graph built in memory has no file key.
+    """
+    try:
+        from graphify.load import shares_all_links
+        if not shares_all_links(G.graph.get("_load_shape")):
+            return None
+    except Exception:
+        return None
+    return G.graph.get("_graph_path")
+
+
+def _build_path_search_graph(G: nx.Graph, undirected: bool) -> nx.Graph:
     if undirected:
         H = nx.Graph()
         H.add_nodes_from(sorted(G.nodes))
@@ -3097,7 +3088,6 @@ def _path_search_graph(G: nx.Graph, undirected: bool) -> nx.Graph:
             for u, v, d in G.edges(data=True)
             if d.get("relation") == "contains"
         ))
-    cache[undirected] = H
     return H
 
 

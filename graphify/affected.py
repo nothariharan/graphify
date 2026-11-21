@@ -520,25 +520,21 @@ def format_affected(
 
 
 def load_graph(path: Path) -> nx.Graph:
-    import json
-    from networkx.readwrite import json_graph
+    """Load graph.json directed, reverse-traversal ready, for `affected`.
+
+    Shape `affected` keeps exactly the loader this module has always used
+    (directed, file's multigraph flag, no `_src`/`_tgt` stamping); the shared
+    seam just adds the snapshot sidecar so a cold process does not re-parse and
+    rebuild the graph on every call.
+    """
+    import json as _json
+
+    from graphify.load import AFFECTED, load_graph as _load_shape
 
     try:
-        from graphify.paths import consumed, read_graph_json
-        raw = read_graph_json(path)
-    except (json.JSONDecodeError, OSError) as exc:
+        return _load_shape(path, AFFECTED)
+    except (_json.JSONDecodeError, OSError) as exc:
         raise RuntimeError(
             f"Cannot read graph file {path}: {exc}. "
             "Re-run 'graphify extract' to regenerate it."
         ) from exc
-    # Force directed so stored caller→callee direction survives the round-trip;
-    # mirrors serve.py and __main__.py (#1174).
-    raw = {**raw, "directed": True}
-    # Normalize the edge key: graphify's `extract` output uses "edges" while
-    # networkx's node_link_data default is "links". Without this, an edges-keyed
-    # graph.json raises an uncaught KeyError: 'links' here — every other loader
-    # (__main__.py) already normalizes this (#738; same class as #1198).
-    if "links" not in raw and "edges" in raw:
-        raw = dict(raw, links=raw["edges"])
-    raw = dict(raw, nodes=consumed(raw["nodes"]), links=consumed(raw["links"]))
-    return json_graph.node_link_graph(raw, edges="links")

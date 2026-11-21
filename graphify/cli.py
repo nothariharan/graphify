@@ -1113,36 +1113,12 @@ def _load_cli_graph(gp: Path):
 
     Directed so stored caller->callee direction survives the load.
     """
-    from networkx.readwrite import json_graph
-    from graphify.paths import consumed, read_graph_json
-
     if not gp.exists():
         print(f"error: graph file not found: {gp}", file=sys.stderr)
         sys.exit(1)
     _enforce_graph_size_cap_or_exit(gp)
-    try:
-        from graphify import snapshot as _snapshot
-        _snap = _snapshot.load_graph(gp, shape="cli")
-    except Exception:
-        _snap = None
-    if _snap is not None:
-        _snap.graph["_graph_path"] = str(gp)
-        return _snap
-    raw = read_graph_json(gp)
-    if "links" not in raw and "edges" in raw:
-        raw = dict(raw, links=raw["edges"])
-    raw = {**raw, "directed": True}
-    raw = dict(raw, nodes=consumed(raw["nodes"]), links=consumed(raw["links"]))
-    G = json_graph.node_link_graph(raw, edges="links")
-    # Let serve._get_trigram_index find its on-disk cache: this path does not go
-    # through serve._read_graph, where the key is normally stashed.
-    G.graph["_graph_path"] = str(gp)
-    try:
-        from graphify import snapshot as _snapshot
-        _snapshot.store_graph(gp, G, shape="cli")
-    except Exception:
-        pass
-    return G
+    from graphify.load import CLI, load_graph as _load_shape
+    return _load_shape(gp, CLI)
 
 
 def _hook_strict_enabled(flag: bool) -> bool:
@@ -2248,53 +2224,10 @@ def dispatch_command(cmd: str) -> None:
             sys.exit(1)
         _enforce_graph_size_cap_or_exit(gp)
         try:
-            import json as _json
-            import networkx as _nx
+            from graphify.load import QUERY, load_graph as _load_shape
 
-            from graphify.paths import consumed_graph_rows, read_graph_json
-            try:
-                from graphify import snapshot as _snapshot
-                G = _snapshot.load_graph(gp, shape="query")
-            except Exception:
-                G = None
-            if G is not None:
-                _legacy_ids = bool(G.graph.pop("_legacy_ids", False))
-            else:
-                _raw = read_graph_json(gp)
-                if "links" not in _raw and "edges" in _raw:
-                    _raw = dict(_raw, links=_raw["edges"])
-                # `query` deliberately keeps the graph undirected (unlike `path` /
-                # `explain`, which force directed=True): BFS/DFS here must explore
-                # both callers and callees of the seed node to build useful
-                # context, and forcing a DiGraph would make G.neighbors() return
-                # successors only, silently dropping every caller-side result for
-                # a seed with no outgoing edges. Direction is instead preserved
-                # per-edge below (mirrors graphify/build.py's _src/_tgt pattern)
-                # so the *rendering* stays correct without narrowing traversal.
-                # Keep in-file markers when present (#2309): unconditionally
-                # overwriting them with source/target would clobber the true
-                # direction of a link persisted in flipped endpoint order.
-                try:
-                    from graphify.build import graph_has_legacy_ids as _legacy
-                    from graphify.build import legacy_id_source_prefix as _legacy_prefix
-                    _legacy_ids = _legacy(
-                        _raw.get("nodes", []), source_prefix=_legacy_prefix(gp)
-                    )
-                except Exception:
-                    _legacy_ids = False
-                _rows = consumed_graph_rows(dict(_raw, links=_raw.get("links", [])))
-                del _raw
-                G = json_graph.node_link_graph(_rows, edges="links")
-                G.graph["_legacy_ids"] = _legacy_ids
-                try:
-                    _snapshot.store_graph(gp, G, shape="query")
-                except Exception:
-                    pass
-            # Let serve._get_trigram_index find its on-disk cache. The query
-            # branch builds its own graph and never goes through
-            # serve._read_graph, where the key is normally stashed; without this
-            # the cache key is unresolvable and every query rebuilds the index.
-            G.graph["_graph_path"] = str(gp)
+            G = _load_shape(gp, QUERY)
+            _legacy_ids = bool(G.graph.pop("_legacy_ids", False))
             try:
                 if _legacy_ids:
                     print(
@@ -2612,7 +2545,6 @@ def dispatch_command(cmd: str) -> None:
             )
             sys.exit(1)
         from graphify.serve import _confidence_tag, _is_ambiguity_refusal, _resolve_path_endpoint
-        from networkx.readwrite import json_graph
         import networkx as _nx
 
         source_label = sys.argv[2]
@@ -2648,19 +2580,14 @@ def dispatch_command(cmd: str) -> None:
             print(f"error: graph file not found: {gp}", file=sys.stderr)
             sys.exit(1)
         _enforce_graph_size_cap_or_exit(gp)
-        from graphify.paths import consumed, read_graph_json
-        _raw = read_graph_json(gp)
-        if "links" not in _raw and "edges" in _raw:
-            _raw = dict(_raw, links=_raw["edges"])
-        # Force directed so the renderer can recover stored caller→callee
-        # direction, and multigraph so exact-pair parallel links (e.g. a
-        # `references` and a `calls` edge between the same two nodes) survive load
-        # instead of being silently collapsed last-writer-wins — otherwise the
-        # printed relation could be one the traversed pair doesn't actually
-        # carry (#2074). Local to this read; serve's shared graph is untouched.
-        _raw = {**_raw, "directed": True, "multigraph": True}
-        _raw = dict(_raw, nodes=consumed(_raw["nodes"]), links=consumed(_raw["links"]))
-        G = json_graph.node_link_graph(_raw, edges="links")
+        from graphify.load import PATH, load_graph as _load_shape
+        # Directed so the renderer can recover stored caller→callee direction,
+        # and multigraph so exact-pair parallel links (e.g. a `references` and a
+        # `calls` edge between the same two nodes) survive load instead of being
+        # silently collapsed last-writer-wins — otherwise the printed relation
+        # could be one the traversed pair doesn't actually carry (#2074). Local
+        # to this read; serve's shared graph is untouched.
+        G = _load_shape(gp, PATH)
         src_nid, src_scored, src_err = _resolve_path_endpoint(G, source_label)
         tgt_nid, tgt_scored, tgt_err = _resolve_path_endpoint(G, target_label)
         for _label, _nid, _err in (
@@ -2670,9 +2597,6 @@ def dispatch_command(cmd: str) -> None:
             if _err or _nid is None:
                 print(_err or f"No node matching '{_label}' found.", file=sys.stderr)
                 sys.exit(EXIT_AMBIGUOUS if _is_ambiguity_refusal(_err) else EXIT_NOT_FOUND)
-        # Let serve._get_trigram_index find its on-disk cache (this path does not
-        # go through serve._read_graph, where the stash normally happens).
-        G.graph["_graph_path"] = str(gp)
         # Ambiguity guard: when both queries resolve to the same node, the
         # shortest path is trivially zero hops, which is almost never what the
         # caller wanted (see bug #828).
@@ -2700,42 +2624,12 @@ def dispatch_command(cmd: str) -> None:
                     )
         # Deterministic shortest path (#2074): hash-seeded neighbor views
         # returned an arbitrary route among equal-length paths that varied per
-        # process. Build a sorted, materialized graph so neighbor order — and
-        # thus the chosen path — is canonical for a given graph.json.
-        from graphify.serve import _weakest_shortest_path
+        # process. The search runs on a sorted, materialized graph, built (and
+        # persisted) once per graph file by `_path_search_graph`.
+        from graphify.serve import _path_search_graph, _weakest_shortest_path
         try:
-            if undirected:
-                _und = _nx.Graph()
-                _und.add_nodes_from(sorted(G.nodes))
-                _und.add_edges_from(sorted((min(u, v), max(u, v)) for u, v in G.edges()))
-                path_nodes, _n_routes, _routes_capped = _weakest_shortest_path(
-                    _und, G, src_nid, tgt_nid)
-            else:
-                # Directed by default (#2487). True direction is NOT raw arc
-                # order: legacy canonicalized files persist a flipped arc with
-                # _src/_tgt markers (#2309), so build the digraph from _src/_tgt
-                # (falling back to the loaded arc) rather than to_directed().
-                _dg = _nx.DiGraph()
-                _dg.add_nodes_from(sorted(G.nodes))
-                _dg.add_edges_from(sorted(
-                    (d.get("_src", u), d.get("_tgt", v)) for u, v, d in G.edges(data=True)
-                ))
-                # A `contains` edge only runs file -> symbol; there is no
-                # stored edge back out to the containing file, so a route that
-                # reaches a symbol (via an `imports`/`calls`/`references` hop)
-                # can never continue on to the file that defines it, and a
-                # file-to-file dependency routed through a shared symbol finds
-                # no path at all even though both halves of the route exist
-                # (#3878). Add the implied reverse hop for traversal only — the
-                # printed segment still recovers the real stored `contains`
-                # edge and its true direction from G, same as any other hop.
-                _dg.add_edges_from(sorted(
-                    (d.get("_tgt", v), d.get("_src", u))
-                    for u, v, d in G.edges(data=True)
-                    if d.get("relation") == "contains"
-                ))
-                path_nodes, _n_routes, _routes_capped = _weakest_shortest_path(
-                    _dg, G, src_nid, tgt_nid)
+            path_nodes, _n_routes, _routes_capped = _weakest_shortest_path(
+                _path_search_graph(G, undirected), G, src_nid, tgt_nid)
         except (_nx.NetworkXNoPath, _nx.NodeNotFound):
             if undirected:
                 print(f"No path found between '{source_label}' and '{target_label}'.")
