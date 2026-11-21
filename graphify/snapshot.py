@@ -1,0 +1,166 @@
+"""Binary snapshot sidecar for graph.json — prototype for Track B.
+
+Two sidecars live beside graph.json:
+
+    graph.json.gfy-struct.pkl   the built networkx graph (structure + attrs)
+    graph.json.gfy-tri.pkl      the trigram index ({ids, postings})
+
+Both are keyed on the source file's (mtime_ns, size, sha256) plus a format
+version. A miss, a stale key, a truncated file or any unpickle failure falls
+back to the current JSON path silently, so the sidecar can only ever cost a
+rebuild, never a wrong answer.
+
+Enabled with GRAPHIFY_SNAPSHOT=1. GRAPHIFY_SNAPSHOT_VERIFY=0 skips the sha256
+check and trusts (mtime_ns, size) — measure before choosing.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import pickle
+import tempfile
+from pathlib import Path
+
+VERSION = 1
+
+STRUCT_SUFFIX = ".gfy-{shape}-struct.pkl"
+TRIGRAM_SUFFIX = ".gfy-{shape}-tri.pkl"
+
+
+def enabled() -> bool:
+    return os.environ.get("GRAPHIFY_SNAPSHOT", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def verify_enabled() -> bool:
+    return os.environ.get("GRAPHIFY_SNAPSHOT_VERIFY", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def struct_path(graph_path, shape: str = "serve") -> Path:
+    p = Path(graph_path)
+    return p.with_name(p.name + STRUCT_SUFFIX.format(shape=shape))
+
+
+def trigram_path(graph_path, shape: str = "serve") -> Path:
+    p = Path(graph_path)
+    return p.with_name(p.name + TRIGRAM_SUFFIX.format(shape=shape))
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def file_key(graph_path) -> dict:
+    """The identity a sidecar is valid for. Raises OSError if the file is gone."""
+    p = Path(graph_path)
+    st = p.stat()
+    key = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "v": VERSION}
+    if verify_enabled():
+        key["sha256"] = _sha256(p)
+    return key
+
+
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    """Per-process temp file then rename, so a reader never sees a half write."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        tmp.replace(dest)
+    except Exception:
+        try:
+            tmp.unlink()
+        except Exception:
+            pass
+        raise
+
+
+def _atomic_pickle(dest: Path, blob) -> None:
+    _atomic_write_bytes(dest, pickle.dumps(blob, protocol=5))
+
+
+def _read(dest: Path):
+    try:
+        with dest.open("rb") as fh:
+            return pickle.load(fh)
+    except Exception:
+        return None
+
+
+def _valid(blob, key: dict) -> bool:
+    return isinstance(blob, dict) and blob.get("key") == key
+
+
+def load_graph(graph_path, shape: str = "serve"):
+    """The pickled networkx graph for this exact file, or None."""
+    if not enabled():
+        return None
+    try:
+        key = file_key(graph_path)
+        blob = _read(struct_path(graph_path, shape))
+        if not _valid(blob, key):
+            return None
+        G = blob.get("G")
+        if G is None:
+            return None
+        # Never carry these across generations: the overlay is a separate
+        # sidecar that can change without graph.json, and the path is per-machine.
+        G.graph.pop("_learning_overlay", None)
+        G.graph.pop("_graph_path", None)
+        G.graph.pop("_trigram_index", None)
+        return G
+    except Exception:
+        return None
+
+
+def store_graph(graph_path, G, shape: str = "serve") -> None:
+    if not enabled():
+        return
+    try:
+        key = file_key(graph_path)
+        # Pickle G in place rather than G.copy(): networkx's copy() re-adds edges
+        # in G.edges() order, which reorders equally-ranked neighbours inside one
+        # adjacency list. `explain` keeps tie breaks in adjacency order, so the
+        # copy silently changed which of two same-file references printed first.
+        saved = {}
+        for k in ("_learning_overlay", "_graph_path", "_trigram_index"):
+            if k in G.graph:
+                saved[k] = G.graph.pop(k)
+        try:
+            blob = pickle.dumps({"key": key, "G": G}, protocol=5)
+        finally:
+            G.graph.update(saved)
+        _atomic_write_bytes(struct_path(graph_path, shape), blob)
+    except Exception:
+        pass
+
+
+def load_trigram(graph_path, shape: str = "serve"):
+    if not enabled():
+        return None
+    try:
+        key = file_key(graph_path)
+        blob = _read(trigram_path(graph_path, shape))
+        if not _valid(blob, key):
+            return None
+        return {"ids": blob["ids"], "postings": blob["postings"], "set_cache": {}}
+    except Exception:
+        return None
+
+
+def store_trigram(graph_path, idx: dict, shape: str = "serve") -> None:
+    if not enabled():
+        return
+    try:
+        key = file_key(graph_path)
+        _atomic_pickle(
+            trigram_path(graph_path, shape),
+            {"key": key, "ids": idx["ids"], "postings": idx["postings"]},
+        )
+    except Exception:
+        pass

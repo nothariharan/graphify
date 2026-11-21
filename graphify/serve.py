@@ -56,42 +56,60 @@ def _read_graph(graph_path: str) -> nx.Graph:
         raise FileNotFoundError(f"Graph file not found: {resolved}")
     check_graph_file_size_cap(resolved)
     safe = resolved
-    data = read_graph_json(safe)
-    if "links" not in data and "edges" in data:
-        data = dict(data, links=data["edges"])
-    # Stash the on-disk logical flag before the load-time override below:
-    # `directed: True` exists only so renderers can recover stored arc
-    # order (#2309); tools that care about logical direction (#2487) must
-    # not mistake the override for graph truth.
-    _logical_directed = bool(data.get("directed", False))
-    data = {**data, "directed": True}
-    # Repair files whose links hold parallel edges while the serialized flag says
-    # otherwise (#4500): older writers restored original_links verbatim while
-    # node_link_data derived "multigraph": false from the simple graph. Forced the
-    # same way "directed" is forced above, so the load keeps every relationship
-    # instead of collapsing parallel edges.
-    if has_parallel_links(data.get("links"), directed=True):
-        data = {**data, "multigraph": True}
     try:
-        from graphify.build import graph_has_legacy_ids as _legacy
-        from graphify.build import legacy_id_source_prefix as _legacy_prefix
-        if _legacy(data.get("nodes", []), source_prefix=_legacy_prefix(safe)):
-            print(
-                "[graphify] note: this graph uses the pre-#1504 node-ID scheme; "
-                "rebuild with `graphify extract --force` for path-qualified IDs.",
-                file=sys.stderr,
-            )
+        from graphify import snapshot as _snapshot
+        G = _snapshot.load_graph(safe)
     except Exception:
-        pass
-    G = json_graph.node_link_graph(
-        dict(data, nodes=consumed(data["nodes"]), links=consumed(data["links"])), edges="links",
-    )
-    G.graph["_logical_directed"] = _logical_directed
-    # node_link_graph drops top-level keys other than data["graph"], so the
-    # build commit export.to_json writes there is stashed by hand (#3354).
-    _commit = data.get("built_at_commit")
-    if isinstance(_commit, str) and _commit.strip():
-        G.graph["_built_at_commit"] = _commit.strip()
+        G = None
+    if G is not None:
+        _legacy_hit = bool(G.graph.pop("_legacy_ids", False))
+        _commit = G.graph.get("_built_at_commit")
+    else:
+        data = read_graph_json(safe)
+        if "links" not in data and "edges" in data:
+            data = dict(data, links=data["edges"])
+        # Stash the on-disk logical flag before the load-time override below:
+        # `directed: True` exists only so renderers can recover stored arc
+        # order (#2309); tools that care about logical direction (#2487) must
+        # not mistake the override for graph truth.
+        _logical_directed = bool(data.get("directed", False))
+        data = {**data, "directed": True}
+        # Repair files whose links hold parallel edges while the serialized flag says
+        # otherwise (#4500): older writers restored original_links verbatim while
+        # node_link_data derived "multigraph": false from the simple graph. Forced the
+        # same way "directed" is forced above, so the load keeps every relationship
+        # instead of collapsing parallel edges.
+        if has_parallel_links(data.get("links"), directed=True):
+            data = {**data, "multigraph": True}
+        _legacy_hit = False
+        try:
+            from graphify.build import graph_has_legacy_ids as _legacy
+            from graphify.build import legacy_id_source_prefix as _legacy_prefix
+            _legacy_hit = bool(
+                _legacy(data.get("nodes", []), source_prefix=_legacy_prefix(safe))
+            )
+        except Exception:
+            pass
+        G = json_graph.node_link_graph(
+            dict(data, nodes=consumed(data["nodes"]), links=consumed(data["links"])), edges="links",
+        )
+        G.graph["_logical_directed"] = _logical_directed
+        # node_link_graph drops top-level keys other than data["graph"], so the
+        # build commit export.to_json writes there is stashed by hand (#3354).
+        _commit = data.get("built_at_commit")
+        if isinstance(_commit, str) and _commit.strip():
+            G.graph["_built_at_commit"] = _commit.strip()
+        G.graph["_legacy_ids"] = _legacy_hit
+        try:
+            _snapshot.store_graph(safe, G)
+        except Exception:
+            pass
+    if _legacy_hit:
+        print(
+            "[graphify] note: this graph uses the pre-#1504 node-ID scheme; "
+            "rebuild with `graphify extract --force` for path-qualified IDs.",
+            file=sys.stderr,
+        )
     # Attach the work-memory overlay (derived sidecar next to graph.json) so
     # the query/MCP read surface can annotate NODE lines display-only. Empty
     # when no sidecar exists, leaving un-annotated output byte-identical.
@@ -938,6 +956,16 @@ def _get_trigram_index(G: nx.Graph) -> dict:
     if idx is not None:
         G.graph["_trigram_index"] = idx
         return idx
+    try:
+        from graphify import snapshot as _snapshot
+        _gp = G.graph.get("_graph_path")
+        if _gp:
+            idx = _snapshot.load_trigram(_gp, shape="shared")
+            if idx is not None:
+                G.graph["_trigram_index"] = idx
+                return idx
+    except Exception:
+        pass
     ids = list(G.nodes())
     fields = _node_fields(G)
     postings: dict[str, array] = {}
@@ -950,6 +978,13 @@ def _get_trigram_index(G: nx.Graph) -> dict:
             bucket.append(i)
     idx = {"ids": ids, "postings": postings, "set_cache": {}}
     _store_trigram_cache(G, idx)
+    try:
+        from graphify import snapshot as _snapshot
+        _gp = G.graph.get("_graph_path")
+        if _gp:
+            _snapshot.store_trigram(_gp, idx, shape="shared")
+    except Exception:
+        pass
     G.graph["_trigram_index"] = idx
     return idx
 

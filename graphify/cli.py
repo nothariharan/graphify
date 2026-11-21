@@ -1120,6 +1120,14 @@ def _load_cli_graph(gp: Path):
         print(f"error: graph file not found: {gp}", file=sys.stderr)
         sys.exit(1)
     _enforce_graph_size_cap_or_exit(gp)
+    try:
+        from graphify import snapshot as _snapshot
+        _snap = _snapshot.load_graph(gp, shape="cli")
+    except Exception:
+        _snap = None
+    if _snap is not None:
+        _snap.graph["_graph_path"] = str(gp)
+        return _snap
     raw = read_graph_json(gp)
     if "links" not in raw and "edges" in raw:
         raw = dict(raw, links=raw["edges"])
@@ -1129,6 +1137,11 @@ def _load_cli_graph(gp: Path):
     # Let serve._get_trigram_index find its on-disk cache: this path does not go
     # through serve._read_graph, where the key is normally stashed.
     G.graph["_graph_path"] = str(gp)
+    try:
+        from graphify import snapshot as _snapshot
+        _snapshot.store_graph(gp, G, shape="cli")
+    except Exception:
+        pass
     return G
 
 
@@ -2239,31 +2252,44 @@ def dispatch_command(cmd: str) -> None:
             import networkx as _nx
 
             from graphify.paths import consumed_graph_rows, read_graph_json
-            _raw = read_graph_json(gp)
-            if "links" not in _raw and "edges" in _raw:
-                _raw = dict(_raw, links=_raw["edges"])
-            # `query` deliberately keeps the graph undirected (unlike `path` /
-            # `explain`, which force directed=True): BFS/DFS here must explore
-            # both callers and callees of the seed node to build useful
-            # context, and forcing a DiGraph would make G.neighbors() return
-            # successors only, silently dropping every caller-side result for
-            # a seed with no outgoing edges. Direction is instead preserved
-            # per-edge below (mirrors graphify/build.py's _src/_tgt pattern)
-            # so the *rendering* stays correct without narrowing traversal.
-            # Keep in-file markers when present (#2309): unconditionally
-            # overwriting them with source/target would clobber the true
-            # direction of a link persisted in flipped endpoint order.
             try:
-                from graphify.build import graph_has_legacy_ids as _legacy
-                from graphify.build import legacy_id_source_prefix as _legacy_prefix
-                _legacy_ids = _legacy(
-                    _raw.get("nodes", []), source_prefix=_legacy_prefix(gp)
-                )
+                from graphify import snapshot as _snapshot
+                G = _snapshot.load_graph(gp, shape="query")
             except Exception:
-                _legacy_ids = False
-            _rows = consumed_graph_rows(dict(_raw, links=_raw.get("links", [])))
-            del _raw
-            G = json_graph.node_link_graph(_rows, edges="links")
+                G = None
+            if G is not None:
+                _legacy_ids = bool(G.graph.pop("_legacy_ids", False))
+            else:
+                _raw = read_graph_json(gp)
+                if "links" not in _raw and "edges" in _raw:
+                    _raw = dict(_raw, links=_raw["edges"])
+                # `query` deliberately keeps the graph undirected (unlike `path` /
+                # `explain`, which force directed=True): BFS/DFS here must explore
+                # both callers and callees of the seed node to build useful
+                # context, and forcing a DiGraph would make G.neighbors() return
+                # successors only, silently dropping every caller-side result for
+                # a seed with no outgoing edges. Direction is instead preserved
+                # per-edge below (mirrors graphify/build.py's _src/_tgt pattern)
+                # so the *rendering* stays correct without narrowing traversal.
+                # Keep in-file markers when present (#2309): unconditionally
+                # overwriting them with source/target would clobber the true
+                # direction of a link persisted in flipped endpoint order.
+                try:
+                    from graphify.build import graph_has_legacy_ids as _legacy
+                    from graphify.build import legacy_id_source_prefix as _legacy_prefix
+                    _legacy_ids = _legacy(
+                        _raw.get("nodes", []), source_prefix=_legacy_prefix(gp)
+                    )
+                except Exception:
+                    _legacy_ids = False
+                _rows = consumed_graph_rows(dict(_raw, links=_raw.get("links", [])))
+                del _raw
+                G = json_graph.node_link_graph(_rows, edges="links")
+                G.graph["_legacy_ids"] = _legacy_ids
+                try:
+                    _snapshot.store_graph(gp, G, shape="query")
+                except Exception:
+                    pass
             # Let serve._get_trigram_index find its on-disk cache. The query
             # branch builds its own graph and never goes through
             # serve._read_graph, where the key is normally stashed; without this
@@ -2800,6 +2826,7 @@ def dispatch_command(cmd: str) -> None:
             print(refusal)
             sys.exit(EXIT_AMBIGUOUS if _is_ambiguity_refusal(refusal) else EXIT_NOT_FOUND)
         d = G.nodes[nid]
+        print(f"Node: {d.get('label', nid)}")
         print(f"  ID:        {nid}")
         print(
             f"  Source:    {d.get('source_file', '')} {d.get('source_location', '')}".rstrip()
