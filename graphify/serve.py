@@ -2343,6 +2343,52 @@ def _display_graph_path(graph_path: str) -> str:
         return str(graph_path)
 
 
+def _fill_view_edges(H: nx.Graph, G: nx.Graph) -> None:
+    """Fill `H` from `G`'s nodes and edges without going through `add_edge`.
+
+    Produces exactly the graph `H.add_nodes_from(G.nodes(data=True))` followed by
+    `H.add_edge(u, v, **{**d, "_src": ..., "_tgt": ...})` per edge does ΓÇö node
+    order, attribute-dict order, the undirected fold of mutual arcs (merging
+    their attrs on a `Graph`), multigraph key allocation, and the single shared
+    keydict on both half-edges. Only the per-edge `add_edge` call is gone: on the
+    70k-node benchmark graph its kwargs unpack, `new_edge_key` and
+    `nx._clear_cache` cost ~4 s of the first `query_graph` ΓÇö most of the MCP
+    server's time to first answer when the view is not cached yet.
+    `test_view_edges_match_add_edge` diffs this against the per-edge call.
+    """
+    adj = H._adj
+    nodes = H._node
+    for nid, d in G.nodes(data=True):
+        nodes[nid] = dict(d)
+        adj[nid] = {}
+    if H.is_multigraph():
+        for u, v, d in G.edges(data=True):
+            row = dict(d)
+            row["_src"] = d.get("_src", u)
+            row["_tgt"] = d.get("_tgt", v)
+            keydict = adj[u].get(v)
+            if keydict is None:
+                keydict = {0: row}
+                adj[u][v] = keydict
+                adj[v][u] = keydict
+                continue
+            key = len(keydict)
+            while key in keydict:
+                key += 1
+            keydict[key] = row
+        return
+    for u, v, d in G.edges(data=True):
+        row = dict(d)
+        row["_src"] = d.get("_src", u)
+        row["_tgt"] = d.get("_tgt", v)
+        existing = adj[u].get(v)
+        if existing is None:
+            adj[u][v] = row
+            adj[v][u] = row
+        else:
+            existing.update(row)
+
+
 def _traversal_view(G: nx.Graph) -> nx.Graph:
     """Undirected copy of `G` for BFS/DFS, with true direction kept per edge.
 
@@ -2393,9 +2439,7 @@ def _traversal_view(G: nx.Graph) -> nx.Graph:
     # the (node, edge) guard, which could match by coincidence.
     H.graph.pop("_degree_cache", None)
     H.graph.pop("_adj_index", None)
-    H.add_nodes_from(G.nodes(data=True))
-    for u, v, d in G.edges(data=True):
-        H.add_edge(u, v, **{**d, "_src": d.get("_src", u), "_tgt": d.get("_tgt", v)})
+    _fill_view_edges(H, G)
     G.graph["_traversal_view"] = H
     return H
 

@@ -21,6 +21,86 @@ from graphify.serve import (
 )
 
 
+def _reference_view(G):
+    """`_traversal_view` as `add_edge` built it, kept as the oracle."""
+    H = nx.MultiGraph() if G.is_multigraph() else nx.Graph()
+    H.graph.update(G.graph)
+    H.graph.pop("_degree_cache", None)
+    H.graph.pop("_adj_index", None)
+    H.add_nodes_from(G.nodes(data=True))
+    for u, v, d in G.edges(data=True):
+        H.add_edge(u, v, **{**d, "_src": d.get("_src", u), "_tgt": d.get("_tgt", v)})
+    return H
+
+
+def _shape(H):
+    """Everything about a graph that a caller can observe, in order."""
+    if H.is_multigraph():
+        edges = [(u, v, k, list(d.items())) for u, v, k, d in H.edges(keys=True, data=True)]
+    else:
+        edges = [(u, v, list(d.items())) for u, v, d in H.edges(data=True)]
+    return (
+        [n for n in H.nodes],
+        [(n, list(d.items())) for n, d in H.nodes(data=True)],
+        edges,
+        H.is_directed(),
+        sorted(H.graph),
+    )
+
+
+def _graph_cases():
+    cases = []
+    # mutual arcs on a DiGraph fold, and the later attrs merge into the first row
+    D = nx.DiGraph()
+    D.add_node("a", label="a", source_file="a.py")
+    D.add_node("b", label="b", source_file="b.py")
+    D.add_edge("a", "b", relation="calls", confidence="EXTRACTED")
+    D.add_edge("b", "a", relation="imports", context="import")
+    D.add_edge("b", "b", relation="recurses")
+    cases.append(D)
+    # pre-set direction markers win, and key order is preserved
+    D2 = nx.DiGraph()
+    D2.add_node("x", label="x")
+    D2.add_edge("x", "y", _src="y", _tgt="x", relation="calls")
+    D2.add_edge("y", "x", relation="calls")
+    cases.append(D2)
+    # multigraph: mutual arcs keep both keys, parallel arcs get 0, 1, 2
+    M = nx.MultiDiGraph()
+    M.add_node("p", label="p", community=1)
+    M.add_node("q", label="q", community=1)
+    M.add_edge("p", "q", relation="calls")
+    M.add_edge("p", "q", relation="calls")
+    M.add_edge("q", "p", relation="imports")
+    M.add_edge("p", "q", relation="calls", key=0)
+    M.add_edge("q", "q", relation="recurses")
+    cases.append(M)
+    # same class and content as a served graph: node attrs in JSON key order
+    G = nx.Graph()
+    G.add_node("m", label="m()", source_file="m.py", source_location="L3")
+    G.add_node("n", label="n()", source_file="n.py")
+    G.add_edge("m", "n", relation="calls", confidence="INFERRED")
+    cases.append(G)
+    return cases
+
+
+def test_view_edges_match_add_edge():
+    for G in _graph_cases():
+        want = _reference_view(G)
+        got = nx.MultiGraph() if G.is_multigraph() else nx.Graph()
+        got.graph.update(G.graph)
+        got.graph.pop("_degree_cache", None)
+        got.graph.pop("_adj_index", None)
+        from graphify.serve import _fill_view_edges
+
+        _fill_view_edges(got, G)
+        assert _shape(got) == _shape(want)
+        # half-edges share one keydict, exactly like add_edge
+        if got.is_multigraph():
+            for u, v in got.edges():
+                if u != v:
+                    assert got._adj[u][v] is got._adj[v][u]
+
+
 def _write(tmp_path, edges, name="graph.json"):
     G = nx.Graph()
     for n in sorted({n for e in edges for n in e[:2]}):
