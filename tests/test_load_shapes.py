@@ -8,6 +8,7 @@ without the case that differs.
 """
 from __future__ import annotations
 
+import copy
 import json
 import pickle
 from pathlib import Path
@@ -244,3 +245,93 @@ def test_affected_reports_the_same_runtime_error(tmp_path):
 
     with pytest.raises(RuntimeError, match="Cannot read graph file"):
         affected_load(tmp_path / "nope.json")
+
+
+def _graph_shape(G: nx.Graph) -> tuple:
+    """Everything about a graph a reader can observe, in order."""
+    edges = (
+        list(G.edges(keys=True, data=True))
+        if G.is_multigraph()
+        else list(G.edges(data=True))
+    )
+    return (type(G).__name__, G.is_directed(), list(G.nodes(data=True)), edges, G.graph)
+
+
+# Cases the direct builder has to reproduce exactly: the reader's own quirks
+# (str()-ed attribute keys, `key` staying an attribute on a plain graph,
+# id-less rows) and the shapes the benchmark graphs actually use.
+_NODE_LINK_CASES = {
+    "plain": {"directed": False, "multigraph": False,
+              "nodes": [{"id": "a"}, {"id": "b", "label": "b()"}],
+              "links": [{"source": "a", "target": "b", "relation": "calls"}]},
+    "directed_plain": {"directed": True, "multigraph": False,
+                       "nodes": [{"id": "a"}, {"id": "b"}],
+                       "links": [{"source": "a", "target": "b", "relation": "calls"},
+                                 {"source": "b", "target": "a", "relation": "calls"}]},
+    "parallel_links": {"directed": False, "multigraph": True,
+                       "nodes": [{"id": "a"}, {"id": "b"}],
+                       "links": [{"source": "a", "target": "b", "relation": "calls"},
+                                 {"source": "a", "target": "b", "relation": "references"},
+                                 {"source": "b", "target": "a", "relation": "imports"}]},
+    "directed_parallel": {"directed": True, "multigraph": True,
+                          "nodes": [{"id": "a"}, {"id": "b"}],
+                          "links": [{"source": "a", "target": "b", "relation": "calls"},
+                                    {"source": "a", "target": "b", "relation": "references"}]},
+    "explicit_keys": {"directed": False, "multigraph": True,
+                      "nodes": [{"id": "a"}, {"id": "b"}],
+                      "links": [{"source": "a", "target": "b", "key": "k1", "weight": 1.0},
+                                {"source": "a", "target": "b", "key": "k2", "weight": 2.0},
+                                # a repeated key merges into the existing attributes
+                                {"source": "a", "target": "b", "key": "k1", "weight": 3.0}]},
+    "self_loops": {"directed": True, "multigraph": True,
+                   "nodes": [{"id": "a"}],
+                   "links": [{"source": "a", "target": "a", "relation": "contains"},
+                             {"source": "a", "target": "a", "relation": "contains"}]},
+    "endpoint_absent_from_nodes": {"directed": True, "multigraph": True,
+                                   "nodes": [{"id": "a"}],
+                                   "links": [{"source": "a", "target": "ghost"},
+                                             {"source": "ghost", "target": "ghost"}]},
+    "no_ids_and_list_ids": {"directed": False, "multigraph": False,
+                            "nodes": [{"label": "first"}, {"id": ["p", "q"]},
+                                      {"id": ["x", ["y"]], "label": "nested"}, {"label": "last"}],
+                            "links": [{"source": ["p", "q"], "target": 2, "1": "non-str key"},
+                                      {"source": 0, "target": ["p", "q"]}]},
+    "duplicate_node_rows": {"directed": False, "multigraph": False,
+                            "nodes": [{"id": "a", "label": "a()"}, {"id": "a", "source_file": "a.py"}],
+                            "links": [{"source": "a", "target": "a"}]},
+    "graph_slot_and_key_attribute": {"directed": False, "multigraph": False, "graph": {"name": "g"},
+                                     "nodes": [{"id": "a"}, {"id": "b"}],
+                                     "links": [{"source": "a", "target": "b", "key": 7,
+                                                "weight": 1.0},
+                                               {"source": "a", "target": "b", "weight": 2.5}]},
+}
+
+
+@pytest.mark.parametrize("case", sorted(_NODE_LINK_CASES))
+def test_fast_node_link_graph_matches_networkx(case):
+    """The direct builder must be indistinguishable from the reader it replaced."""
+    rows = copy.deepcopy(_NODE_LINK_CASES[case])
+
+    want = json_graph.node_link_graph(rows, edges="links")
+    got = load._node_link_graph(copy.deepcopy(rows))
+
+    assert _graph_shape(got) == _graph_shape(want)
+
+
+@pytest.mark.parametrize("case", sorted(_NODE_LINK_CASES))
+def test_fast_node_link_graph_matches_networkx_through_consumed(case):
+    """Same, driven by the lazy row generators `_build_from_json` actually passes."""
+    rows = _NODE_LINK_CASES[case]
+    # `consumed` reverses its list in place and the builder keeps the rows, so
+    # each loader gets its own deep copy.
+    want = json_graph.node_link_graph(
+        dict(rows, nodes=consumed(copy.deepcopy(rows["nodes"])),
+             links=consumed(copy.deepcopy(rows["links"]))),
+        edges="links",
+    )
+    got = load._node_link_graph(
+        dict(rows, nodes=consumed(copy.deepcopy(rows["nodes"])),
+             links=consumed(copy.deepcopy(rows["links"])))
+    )
+
+    assert _graph_shape(got) == _graph_shape(want)

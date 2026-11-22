@@ -36,6 +36,7 @@ accidentally ship without the cache.
 """
 from __future__ import annotations
 
+from itertools import count
 from pathlib import Path
 
 import networkx as nx
@@ -140,7 +141,7 @@ def _build_from_json(path: Path, shape: str) -> nx.Graph:
         rows = consumed_graph_rows(dict(data, links=data.get("links", [])))
     else:
         rows = dict(data, nodes=consumed(data["nodes"]), links=consumed(data["links"]))
-    G = json_graph.node_link_graph(rows, edges="links")
+    G = _node_link_graph(rows)
 
     if shape == SERVE:
         G.graph["_logical_directed"] = logical_directed
@@ -151,6 +152,113 @@ def _build_from_json(path: Path, shape: str) -> nx.Graph:
             G.graph["_built_at_commit"] = commit.strip()
     if shape in (SERVE, QUERY):
         G.graph["_legacy_ids"] = legacy
+    return G
+
+
+def _to_tuple(value):
+    """`networkx.readwrite.json_graph.node_link._to_tuple`, for node ids."""
+    if not isinstance(value, tuple | list):
+        return value
+    return tuple(map(_to_tuple, value))
+
+
+def _node_link_graph(rows: dict, *, fast: bool = True) -> nx.Graph:
+    """`node_link_graph(rows, edges="links")` — same graph, one direct pass.
+
+    `node_link_graph` walks its public `add_node`/`add_edge` API row by row, so
+    every one of the 556k links on the benchmark graph pays a kwargs dict, an
+    edge-key lookup, an attribute-dict copy and a `_clear_cache` call. That is
+    ~4 s of the cold load, which is the whole of the MCP server's time to first
+    answer when no structure sidecar exists yet.
+
+    This fills the same dict-of-dicts itself: node order, edge order, multigraph
+    key allocation and the graph-level `graph` slot are all exactly what the
+    reader produces, and each row *is* the attribute dict it becomes (the reader
+    builds a copy, but the rows are consumed as they are read, so there is
+    nothing left to keep the copy apart from). JSON object keys are always
+    `str`, which is what the reader's `str(k)` guarantees.
+    `test_fast_node_link_graph_matches_networkx` diffs every case against it,
+    and `fast=False` keeps the reader available for that test.
+
+    Consumes the rows: each one is stripped of its `source`/`target`/`key` and
+    kept as the edge's (or node's) attribute dict, so `rows` is unusable after.
+    """
+    if not fast:
+        return json_graph.node_link_graph(rows, edges="links")
+    nodes, links = rows["nodes"], rows["links"]
+    multigraph = bool(rows.get("multigraph", True))
+    directed = bool(rows.get("directed", False))
+    G = nx.MultiGraph() if multigraph else nx.Graph()
+    if directed:
+        G = G.to_directed()
+    G.graph = rows.get("graph", {})
+
+    node_attrs = G._node
+    succ = G._succ if directed else G._adj
+    # Where the reverse of an edge lives: `_pred` when arcs are separate,
+    # otherwise the very same undirected adjacency map (networkx assigns both
+    # directions there, so a later `b -> a` row finds the pair already present).
+    back = G._pred if directed else succ
+    counter = count()
+    for row in nodes:
+        node = _to_tuple(row.get("id", next(counter)))
+        row.pop("id", None)
+        existing = node_attrs.get(node)
+        if existing is None:
+            node_attrs[node] = row
+            succ[node] = {}
+            if directed:
+                back[node] = {}
+        else:
+            # add_node merges a repeated id's attributes instead of replacing them.
+            existing.update(row)
+
+    for row in links:
+        u, v = row.pop("source"), row.pop("target")
+        if isinstance(u, list):
+            u = tuple(u)
+        if isinstance(v, list):
+            v = tuple(v)
+        # add_edge's endpoint auto-creation: an unknown endpoint becomes a node
+        # with no attributes, appended where the edge first mentions it.
+        if u not in node_attrs:
+            node_attrs[u] = {}
+            succ[u] = {}
+            if directed:
+                back[u] = {}
+        if v not in node_attrs:
+            node_attrs[v] = {}
+            succ[v] = {}
+            if directed:
+                back[v] = {}
+        if not multigraph:
+            # `datadict` is shared by both endpoints (undirected) or by the
+            # successor and predecessor maps (directed), so a later edge on the
+            # same pair merges into the same dict instead of replacing it.
+            existing = succ[u].get(v)
+            if existing is None:
+                succ[u][v] = row
+                back[v][u] = row
+            else:
+                existing.update(row)
+            continue
+        key = row.pop("key", None)
+        keydict = succ[u].get(v)
+        if keydict is None:
+            keydict = {}
+            keydict[0 if key is None else key] = row
+            succ[u][v] = keydict
+            back[v][u] = keydict
+            continue
+        if key is None:
+            key = len(keydict)
+            while key in keydict:
+                key += 1
+        existing = keydict.get(key)
+        if existing is None:
+            keydict[key] = row
+        else:
+            existing.update(row)
     return G
 
 
