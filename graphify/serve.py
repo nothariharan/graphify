@@ -745,7 +745,13 @@ def _node_search_text_from_fields(f: "_NodeFields", nid: str) -> str:
 # fresh process. Building the index dominates a cold CLI call (~6.7s of ~10.3s
 # on the Masque graph) while the result is small and pickles in ~0.05s, so it is
 # also persisted beside graph.json. Set GRAPHIFY_TRIGRAM_CACHE_DISABLE=1 to skip.
-_TRIGRAM_CACHE_VERSION = 1
+#
+# Version 2 also persists the per-node query fields that the index was built
+# from (`_node_fields`): recomputing them costs 0.65 s of a 2.2 s cold query on
+# the 70k-node graph, while unpickling them costs 0.15 s. Bump the version
+# whenever the field set or the pickle shape changes; the version is part of the
+# key, so an older entry is a miss and is pruned on the next write.
+_TRIGRAM_CACHE_VERSION = 2
 
 
 def _atomic_write_pickle(dest: Path, blob) -> None:
@@ -886,6 +892,11 @@ def _load_trigram_cache(G: nx.Graph):
     The cache sits beside graph.json inside the workspace, so unpickling it is
     exactly as trusted as loading the graph itself: anyone who can plant this
     file can already rewrite the graph it was derived from.
+
+    The entry also carries the per-node query fields the index was built from
+    (version 2+), so a fresh CLI process does not recompute them; an entry
+    without them (or one whose pickled `_NodeFields` no longer match the class)
+    is still usable as an index, the fields are simply rebuilt on demand.
     """
     key = _trigram_cache_key(G)
     if key is None:
@@ -896,13 +907,14 @@ def _load_trigram_cache(G: nx.Graph):
         if blob.get("key") != key:
             return None
         # `set_cache` memoizes within one process only; it is never persisted.
-        return {"ids": blob["ids"], "postings": blob["postings"], "set_cache": {}}
+        return {"ids": blob["ids"], "postings": blob["postings"], "set_cache": {},
+                "fields": blob.get("fields")}
     except Exception:
         return None
 
 
-def _store_trigram_cache(G: nx.Graph, idx: dict) -> None:
-    """Persist the index next to graph.json. Never raises; a failure just costs
+def _store_trigram_cache(G: nx.Graph, idx: dict, fields=None) -> None:
+    """Persist the index beside graph.json. Never raises; a failure just costs
     the next process a rebuild."""
     key = _trigram_cache_key(G)
     if key is None:
@@ -913,11 +925,27 @@ def _store_trigram_cache(G: nx.Graph, idx: dict) -> None:
         # function is documented as never raising.
         _dest = _trigram_cache_path(key[0], key)
         _atomic_write_pickle(
-            _dest, {"key": key, "ids": idx["ids"], "postings": idx["postings"]}
+            _dest,
+            {"key": key, "ids": idx["ids"], "postings": idx["postings"], "fields": fields},
         )
         _prune_trigram_cache(_dest)
     except Exception:
         pass
+
+
+def _install_fields_cache(G: nx.Graph, fields) -> None:
+    """Adopt per-node query fields that were persisted with the index.
+
+    Same node set and same graph file as the index, so the values are exactly
+    what `_node_fields` would compute; `_node_fields`' own node-count guard is
+    mirrored here. A graph that already has the cache (the traversal view
+    inherits it from its parent) keeps what it has.
+    """
+    if fields is None or G.graph.get("_node_fields_cache") is not None:
+        return
+    n = G.number_of_nodes()
+    if isinstance(fields, dict) and len(fields) == n:
+        G.graph["_node_fields_cache"] = (n, fields)
 
 
 def _get_trigram_index(G: nx.Graph) -> dict:
@@ -936,19 +964,14 @@ def _get_trigram_index(G: nx.Graph) -> dict:
         if _gp:
             idx = _snapshot.load_trigram(_gp, shape="shared")
             if idx is not None:
-                fields = idx.pop("fields", None)
-                if (
-                    isinstance(fields, dict)
-                    and len(fields) == G.number_of_nodes()
-                    and G.graph.get("_node_fields_cache") is None
-                ):
-                    G.graph["_node_fields_cache"] = (G.number_of_nodes(), fields)
+                _install_fields_cache(G, idx.pop("fields", None))
                 G.graph["_trigram_index"] = idx
                 return idx
     except Exception:
         pass
     idx = _load_trigram_cache(G)
     if idx is not None:
+        _install_fields_cache(G, idx.pop("fields", None))
         G.graph["_trigram_index"] = idx
         return idx
     ids = list(G.nodes())
@@ -962,7 +985,7 @@ def _get_trigram_index(G: nx.Graph) -> dict:
                 postings[g] = bucket
             bucket.append(i)
     idx = {"ids": ids, "postings": postings, "set_cache": {}}
-    _store_trigram_cache(G, idx)
+    _store_trigram_cache(G, idx, fields=fields)
     try:
         from graphify import snapshot as _snapshot
         _gp = G.graph.get("_graph_path")

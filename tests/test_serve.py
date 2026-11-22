@@ -24,6 +24,7 @@ from graphify.serve import (
     _find_node,
     _trigrams,
     _node_search_text,
+    _node_fields,
     _get_trigram_index,
     _trigram_candidates,
     _filter_graph_by_context,
@@ -442,6 +443,92 @@ def test_trigram_index_cached_and_rebuilt_per_graph():
     assert G.graph["_trigram_index"] is idx1
     G2 = _make_big_graph()
     assert _get_trigram_index(G2) is not idx1       # a fresh graph rebuilds (reload safety)
+
+
+def _write_graph_file(tmp_path, G=None) -> "object":
+    """A graph.json on disk (so the on-disk trigram cache has a key) + its path."""
+    G = G if G is not None else _make_big_graph()
+    data = json_graph.node_link_data(G, edges="links")
+    data["directed"] = False
+    path = tmp_path / "graph.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def test_trigram_cache_persists_node_fields(tmp_path, monkeypatch):
+    """A fresh CLI process must not recompute per-node fields (~0.65 s on 70k nodes).
+
+    The on-disk index carries the `_NodeFields` it was built from, and a cache
+    hit installs them on the graph exactly like the snapshot sidecar already
+    does. Proven the hard way: the second process makes `_node_fields` raise, so
+    a rebuild would fail the test instead of merely being slow.
+    """
+    from graphify import load as L
+
+    monkeypatch.setenv("GRAPHIFY_TRIGRAM_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.delenv("GRAPHIFY_TRIGRAM_CACHE_DISABLE", raising=False)
+    path = _write_graph_file(tmp_path)
+
+    G = L.load_graph(path, L.CLI)
+    want = _node_fields(G)
+    idx = _get_trigram_index(G)                     # builds and stores both
+    entries = list((tmp_path / "cache").glob("trigram-*.pkl"))
+    assert entries, "the index was not persisted"
+
+    G2 = L.load_graph(path, L.CLI)
+    assert G2.graph.get("_node_fields_cache") is None
+
+    def _boom(_G):
+        raise AssertionError("_node_fields was rebuilt despite a cache hit")
+
+    monkeypatch.setattr("graphify.serve._node_fields", _boom)
+    idx2 = _get_trigram_index(G2)
+    assert idx2["ids"] == idx["ids"]
+    assert G2.graph["_node_fields_cache"][1] == want
+
+
+def test_trigram_cache_fields_survive_a_new_generation(tmp_path, monkeypatch):
+    """A rewritten graph.json is a new key: its fields are rebuilt, not inherited."""
+    from graphify import load as L
+
+    monkeypatch.setenv("GRAPHIFY_TRIGRAM_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.delenv("GRAPHIFY_TRIGRAM_CACHE_DISABLE", raising=False)
+    path = _write_graph_file(tmp_path)
+    old = L.load_graph(path, L.CLI)
+    old_fields = _node_fields(old)
+    _get_trigram_index(old)
+
+    grown = _make_big_graph()
+    grown.add_node("extra", label="ZebraQuokkaWidgetTwo", source_file="zoo/two.py")
+    _write_graph_file(tmp_path, grown)
+    new = L.load_graph(path, L.CLI)
+    new_idx = _get_trigram_index(new)
+    new_fields = new.graph["_node_fields_cache"][1]
+    assert "extra" in new_fields
+    assert new_fields["extra"] != old_fields.get("extra")
+    assert new_idx["ids"][-1] == "extra" or "extra" in new_idx["ids"]
+
+
+def test_learning_overlay_does_not_change_cached_fields(tmp_path, monkeypatch):
+    """The overlay is display-only: fields from the cache equal fresh ones with it on."""
+    from graphify import load as L
+    from graphify.reflect import LEARNING_SIDECAR_NAME
+
+    monkeypatch.setenv("GRAPHIFY_TRIGRAM_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.delenv("GRAPHIFY_TRIGRAM_CACHE_DISABLE", raising=False)
+    path = _write_graph_file(tmp_path)
+    G = _load_graph(str(path))                      # the server read: overlay attached
+    fresh = _node_fields(G)
+    _get_trigram_index(G)                           # persist the fields
+
+    (tmp_path / LEARNING_SIDECAR_NAME).write_text(
+        json.dumps({"nodes": {"id0": {"source_file": "pkg/item_0.py", "why": "overlaid"}}}),
+        encoding="utf-8",
+    )
+    G2 = _load_graph(str(path))
+    assert G2.graph.get("_learning_overlay")        # the sidecar was picked up
+    _get_trigram_index(G2)
+    assert G2.graph["_node_fields_cache"][1] == fresh
 
 
 def test_query_terms_strips_search_punctuation():
