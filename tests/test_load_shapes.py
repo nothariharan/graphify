@@ -20,7 +20,7 @@ from networkx.readwrite import json_graph
 from graphify import load, snapshot
 from graphify.load import AFFECTED, CLI, PATH, QUERY, SERVE, load_graph
 from graphify.paths import consumed, consumed_graph_rows, read_graph_json
-from graphify.serve import _path_search_graph
+from graphify.serve import _get_trigram_index, _path_search_graph, _trigram_cache_key
 
 NODES = [
     {"id": "b", "label": "b()", "source_file": "pkg/b.py", "source_location": "L1"},
@@ -188,10 +188,37 @@ def test_legacy_ids_reach_the_shape_that_warns(tmp_path):
 
 
 def test_affected_keeps_its_no_graph_path_contract(tmp_path):
-    """`affected` never stashed a path for the trigram cache; nothing else should start."""
+    """`affected` never stashes a path in its graph dict; nothing else should start."""
     path = _write(tmp_path)
     assert "_graph_path" not in load_graph(path, AFFECTED).graph
     assert load_graph(path, CLI).graph["_graph_path"] == str(path)
+
+
+def test_affected_still_keys_the_trigram_cache_on_its_file(tmp_path, monkeypatch):
+    """The graph dict stays clean, but the on-disk trigram cache still gets a source.
+
+    The index is a function of the file's nodes, not of a shape, so `affected`
+    shares the one the CLI writes instead of rebuilding it per process (that
+    rebuild was 1.2-2.7 s of a cold `affected`). Proven by making the build path
+    raise: only a cache hit can resolve the node.
+    """
+    monkeypatch.setenv("GRAPHIFY_TRIGRAM_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.delenv("GRAPHIFY_TRIGRAM_CACHE_DISABLE", raising=False)
+    path = _write(tmp_path)
+
+    first = load_graph(path, CLI)
+    _get_trigram_index(first)                       # build + persist
+    assert list((tmp_path / "cache").glob("trigram-*.pkl"))
+
+    affected = load_graph(path, AFFECTED)
+    assert "_graph_path" not in affected.graph
+    assert _trigram_cache_key(affected) is not None
+    monkeypatch.setattr("graphify.serve._node_fields", _boom_fields)
+    assert _get_trigram_index(affected)["ids"] == list(first.nodes)
+
+
+def _boom_fields(_G):
+    raise AssertionError("_node_fields was rebuilt for the affected shape")
 
 
 def test_path_search_graph_is_persisted_and_reused(tmp_path, monkeypatch):

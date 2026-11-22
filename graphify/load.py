@@ -91,6 +91,17 @@ def load_graph(graph_path, shape: str = SERVE) -> nx.Graph:
         # Source path for the on-disk trigram cache key (`_get_trigram_index`)
         # and for the persisted shortest-path graph (`_path_search_graph`).
         G.graph["_graph_path"] = str(path)
+    else:
+        # `affected` keeps its graph dict free of `_graph_path` (its output never
+        # names the file, and `graph` is what node_link_data re-serializes), but
+        # the on-disk trigram cache is keyed on the source file, not on the
+        # shape: without a source a cold `affected` rebuilt the whole index on
+        # every call (1.2 s on the 27k graph, 2.7 s on the 70k one). The object
+        # attribute is invisible to `node_link_data`, so the contract holds.
+        try:
+            G._gfy_graph_source = str(path)
+        except Exception:
+            pass
     G.graph["_load_shape"] = shape
     return G
 

@@ -810,7 +810,11 @@ def _trigram_cache_key(G: nx.Graph):
     cached = getattr(G, "_gfy_trigram_cache_key", None)
     if cached is not None:
         return cached
-    raw = G.graph.get("_graph_path")
+    # `_graph_path` is the normal source. The `affected` shape deliberately keeps
+    # it out of `G.graph` (see `load.load_graph`), so it stashes the same file on
+    # the object instead: the index is keyed on the file, not on the shape, and
+    # every shape reads the nodes in file order.
+    raw = G.graph.get("_graph_path") or getattr(G, "_gfy_graph_source", None)
     if not raw:
         return None
     try:
