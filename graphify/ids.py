@@ -41,6 +41,7 @@ how many times the caller has already casefolded.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import re
 import unicodedata
@@ -49,6 +50,7 @@ from pathlib import Path
 __all__ = ["normalize_id", "make_id", "decl_salt", "DeclIdRegistry"]
 
 
+@functools.lru_cache(maxsize=65536)
 def normalize_id(s: str) -> str:
     r"""Normalize a single ID string to its canonical form.
 
