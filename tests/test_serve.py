@@ -25,6 +25,7 @@ from graphify.serve import (
     _trigrams,
     _node_search_text,
     _node_fields,
+    _PackedNodeFields,
     _get_trigram_index,
     _trigram_candidates,
     _filter_graph_by_context,
@@ -485,6 +486,44 @@ def test_trigram_cache_persists_node_fields(tmp_path, monkeypatch):
     idx2 = _get_trigram_index(G2)
     assert idx2["ids"] == idx["ids"]
     assert G2.graph["_node_fields_cache"][1] == want
+
+
+def test_trigram_cache_stores_node_fields_packed(tmp_path, monkeypatch):
+    """Version 3 stores the fields as one string per node, decoded on read.
+
+    A plain dict of 70k `_NodeFields` costs 190 ms to unpickle (79% of the whole
+    load); packing keeps the same values at ~40 ms. The payload must still carry
+    every node -- including one whose field holds NUL, which cannot be split and
+    travels as an explicit tuple -- and a loaded view must equal a fresh build.
+    """
+    import pickle
+
+    from graphify import load as L
+
+    monkeypatch.setenv("GRAPHIFY_TRIGRAM_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.delenv("GRAPHIFY_TRIGRAM_CACHE_DISABLE", raising=False)
+
+    G = _make_big_graph()
+    G.add_node("nul", label="Odd\x00Label", source_file="pkg/nul.py")
+    path = _write_graph_file(tmp_path, G)
+
+    G = L.load_graph(path, L.CLI)
+    want = _node_fields(G)
+    _get_trigram_index(G)
+
+    entry = next((tmp_path / "cache").glob("trigram-*.pkl"))
+    blob = pickle.loads(entry.read_bytes())
+    payload = blob["fields"]
+    assert isinstance(payload, _PackedNodeFields)
+    assert isinstance(payload.packed["nul"], tuple), "a NUL-bearing field is stored as a tuple"
+    assert len(payload.packed) == G.number_of_nodes()
+
+    G2 = L.load_graph(path, L.CLI)
+    _get_trigram_index(G2)
+    view = G2.graph["_node_fields_cache"][1]
+    assert view == want
+    assert view["nul"].label_len == len("Odd\x00Label")
+    assert list(view) == list(want)
 
 
 def test_trigram_cache_fields_survive_a_new_generation(tmp_path, monkeypatch):

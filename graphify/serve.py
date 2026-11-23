@@ -11,6 +11,7 @@ import sys
 import warnings
 from array import array
 from collections import OrderedDict
+from collections.abc import Mapping
 from pathlib import Path
 import threading
 from typing import NamedTuple
@@ -514,7 +515,109 @@ class _NodeFields(NamedTuple):
     label_len: int
 
 
-def _node_fields(G: nx.Graph) -> dict[str, _NodeFields]:
+# The ten string slots of `_NodeFields`, in field order (`label_len` is an int
+# and travels beside them; see `_pack_node_fields`).
+_FIELDS_TEXT_SLOTS = (
+    "norm_label",
+    "bare_label",
+    "label_tokens",
+    "source",
+    "source_tokens",
+    "nid_lower",
+    "nid_norm",
+    "rationale",
+    "attr_norm",
+    "attr_tokens",
+)
+
+
+class _PackedNodeFields:
+    """Per-node fields packed one NUL-joined string per node (`_pack_node_fields`).
+
+    A dedicated type rather than a bare dict so `_install_fields_cache` can tell a
+    version-3 payload from the plain `dict[str, _NodeFields]` an epoch-old
+    sidecar carries, and so a node literally named "packed" cannot be mistaken
+    for the payload itself.
+    """
+
+    __slots__ = ("packed",)
+
+    def __init__(self, packed: dict) -> None:
+        self.packed = packed
+
+
+def _pack_node_fields(fields: Mapping[str, _NodeFields]) -> _PackedNodeFields:
+    """Persist the per-node fields as ONE NUL-joined string per node.
+
+    Unpickling the plain dict costs 190 ms on the 70k-node benchmark graph --
+    79% of the whole 240 ms trigram-cache load -- because it materializes ~770k
+    strings and 70k tuples before the first query runs. A query reads the fields
+    of only the candidates it visits (3 to 3.3k of 70k on the benchmark queries),
+    so the same values are stored one string per node and split on demand by
+    `_NodeFieldsView`, which leaves ~40 ms of unpickling.
+
+    The `label_len` int travels as the trailing decimal field. A node with a
+    field that itself contains NUL (a label or path never does; a rationale in
+    principle could) is stored as its `(_NodeFields` tuple`)` instead, so the
+    split stays unambiguous. Insertion order -- graph node order -- is kept.
+    """
+    packed: dict[str, "str | tuple"] = {}
+    for nid, f in fields.items():
+        parts = tuple(getattr(f, name) for name in _FIELDS_TEXT_SLOTS)
+        if any("\x00" in part for part in parts):
+            packed[nid] = (parts, f.label_len)
+        else:
+            packed[nid] = "\x00".join(parts) + "\x00" + str(f.label_len)
+    return _PackedNodeFields(packed)
+
+
+def _unpack_node_fields(payload: _PackedNodeFields, nid: str) -> _NodeFields:
+    """The `_NodeFields` one node was packed as, rebuilt exactly."""
+    raw = payload.packed[nid]
+    if isinstance(raw, tuple):
+        return _NodeFields(*raw[0], raw[1])
+    text, _, length = raw.rpartition("\x00")
+    return _NodeFields(*text.split("\x00"), int(length))
+
+
+class _NodeFieldsView(Mapping):
+    """`nid -> _NodeFields` over a packed payload, decoded on first read.
+
+    Every reader indexes it by node id (`_score_query`, `_find_node_tiers`,
+    `_compute_idf`), so decoding per read keeps the unpickle cost proportional to
+    the nodes a query visits instead of the nodes the graph has. `__eq__` compares
+    against a plain dict so a loaded cache stays equal to a freshly built one.
+    """
+
+    def __init__(self, payload: _PackedNodeFields) -> None:
+        self._payload = payload
+        self._decoded: dict[str, _NodeFields] = {}
+
+    def __getitem__(self, nid: str) -> _NodeFields:
+        fields = self._decoded.get(nid)
+        if fields is None:
+            fields = _unpack_node_fields(self._payload, nid)
+            self._decoded[nid] = fields
+        return fields
+
+    def __iter__(self):
+        return iter(self._payload.packed)
+
+    def __len__(self) -> int:
+        return len(self._payload.packed)
+
+    def __eq__(self, other) -> bool:
+        if not isinstance(other, Mapping):
+            return NotImplemented
+        if len(other) != len(self):
+            return False
+        try:
+            return all(self[nid] == fields for nid, fields in other.items())
+        except KeyError:
+            return False
+
+
+def _node_fields(G: nx.Graph) -> Mapping[str, _NodeFields]:
     """Per-node query fields, memoized on the graph object.
 
     Cached exactly like `_trigram_index` / `_idf_cache`, so a hot reload that
@@ -751,7 +854,14 @@ def _node_search_text_from_fields(f: "_NodeFields", nid: str) -> str:
 # the 70k-node graph, while unpickling them costs 0.15 s. Bump the version
 # whenever the field set or the pickle shape changes; the version is part of the
 # key, so an older entry is a miss and is pruned on the next write.
-_TRIGRAM_CACHE_VERSION = 2
+#
+# Version 3 stores those fields packed (`_pack_node_fields`): one NUL-joined
+# string per node instead of a dict of 70k tuples, decoded per node on read by
+# `_NodeFieldsView`. The tuple form unpickles in 190 ms of the 240 ms load on the
+# 70k-node graph (~770k strings and 70k tuples materialized before the first
+# query); the packed form unpickles in ~40 ms and decodes the 3-3.3k candidates a
+# benchmark query actually visits.
+_TRIGRAM_CACHE_VERSION = 3
 
 
 def _atomic_write_pickle(dest: Path, blob) -> None:
@@ -919,7 +1029,10 @@ def _load_trigram_cache(G: nx.Graph):
 
 def _store_trigram_cache(G: nx.Graph, idx: dict, fields=None) -> None:
     """Persist the index beside graph.json. Never raises; a failure just costs
-    the next process a rebuild."""
+    the next process a rebuild.
+
+    `fields` is the packed payload from `_pack_node_fields` (version 3+), not the
+    plain `_NodeFields` dict the index was built from."""
     key = _trigram_cache_key(G)
     if key is None:
         return
@@ -944,10 +1057,19 @@ def _install_fields_cache(G: nx.Graph, fields) -> None:
     what `_node_fields` would compute; `_node_fields`' own node-count guard is
     mirrored here. A graph that already has the cache (the traversal view
     inherits it from its parent) keeps what it has.
+
+    `fields` is the packed payload `_pack_node_fields` returned (version 3+). A
+    payload written before that (a plain `dict[str, _NodeFields]`, e.g. a shared
+    trigram sidecar left by an older build) is still installed as it is.
     """
     if fields is None or G.graph.get("_node_fields_cache") is not None:
         return
     n = G.number_of_nodes()
+    if isinstance(fields, _PackedNodeFields):
+        view = _NodeFieldsView(fields)
+        if len(view) == n:
+            G.graph["_node_fields_cache"] = (n, view)
+        return
     if isinstance(fields, dict) and len(fields) == n:
         G.graph["_node_fields_cache"] = (n, fields)
 
@@ -989,12 +1111,15 @@ def _get_trigram_index(G: nx.Graph) -> dict:
                 postings[g] = bucket
             bucket.append(i)
     idx = {"ids": ids, "postings": postings, "set_cache": {}}
-    _store_trigram_cache(G, idx, fields=fields)
+    # Persist the fields packed: one string per node, decoded per read. Both
+    # sidecars carry the same payload so a hit on either installs the same cache.
+    payload = _pack_node_fields(fields)
+    _store_trigram_cache(G, idx, fields=payload)
     try:
         from graphify import snapshot as _snapshot
         _gp = G.graph.get("_graph_path")
         if _gp:
-            _snapshot.store_trigram(_gp, idx, shape="shared", fields=fields)
+            _snapshot.store_trigram(_gp, idx, shape="shared", fields=payload)
     except Exception:
         pass
     G.graph["_trigram_index"] = idx
