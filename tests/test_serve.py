@@ -699,6 +699,36 @@ def test_traversal_state_is_per_shape_and_guarded_by_size(tmp_path, monkeypatch)
     assert calls, "a graph that grew was served the smaller graph's degrees"
 
 
+def test_trigram_cache_stores_postings_packed(tmp_path, monkeypatch):
+    """Version 4 persists the postings as one buffer + offsets, decoded per read.
+
+    17.7k `array` objects cost 31 ms to unpickle on the 70k-node graph; the packed
+    form halves that. A loaded index must answer exactly like the built one.
+    """
+    import pickle
+
+    from graphify import load as L
+
+    monkeypatch.setenv("GRAPHIFY_TRIGRAM_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.delenv("GRAPHIFY_TRIGRAM_CACHE_DISABLE", raising=False)
+    path = _write_graph_file(tmp_path)
+
+    G = L.load_graph(path, L.CLI)
+    built = _get_trigram_index(G)
+    assert isinstance(built["postings"], dict)
+    blob = next((tmp_path / "cache").glob("trigram-*.pkl")).read_bytes()
+    assert set(pickle.loads(blob)["postings"]) == {"packed"}
+
+    G2 = L.load_graph(path, L.CLI)
+    loaded = _get_trigram_index(G2)
+    assert isinstance(loaded["postings"], serve._PackedPostings)
+    for g in list(built["postings"])[:40]:
+        assert list(loaded["postings"][g]) == list(built["postings"][g])
+    for needle in ("_score_nodes", "query", "graph"):
+        assert serve._trigram_hits(loaded, needle) == serve._trigram_hits(built, needle)
+    assert _trigram_candidates(G2, ["_score_nodes"]) == _trigram_candidates(G, ["_score_nodes"])
+
+
 def test_trigram_cache_fields_survive_a_new_generation(tmp_path, monkeypatch):
     """A rewritten graph.json is a new key: its fields are rebuilt, not inherited."""
     from graphify import load as L

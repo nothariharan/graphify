@@ -943,7 +943,12 @@ def _node_search_text_from_fields(f: "_NodeFields", nid: str) -> str:
 # 70k-node graph (~770k strings and 70k tuples materialized before the first
 # query); the packed form unpickles in ~40 ms and decodes the 3-3.3k candidates a
 # benchmark query actually visits.
-_TRIGRAM_CACHE_VERSION = 3
+#
+# Version 4 packs the postings the same way (`_PackedPostings`): one int32
+# buffer plus offsets instead of 17.7k `array` objects, which halves that part
+# of the load (31 -> 16 ms on the 70k-node graph) and decodes only the trigrams a
+# query asks for.
+_TRIGRAM_CACHE_VERSION = 4
 
 
 def _atomic_write_pickle(dest: Path, blob) -> None:
@@ -1103,7 +1108,7 @@ def _load_trigram_cache(G: nx.Graph):
         if blob.get("key") != key:
             return None
         # `set_cache` memoizes within one process only; it is never persisted.
-        return {"ids": blob["ids"], "postings": blob["postings"], "set_cache": {},
+        return {"ids": blob["ids"], "postings": _unpack_postings(blob), "set_cache": {},
                 "fields": blob.get("fields")}
     except Exception:
         return None
@@ -1123,9 +1128,14 @@ def _store_trigram_cache(G: nx.Graph, idx: dict, fields=None) -> None:
         # which raises RuntimeError when it cannot be determined, and this
         # function is documented as never raising.
         _dest = _trigram_cache_path(key[0], key)
+        postings = idx["postings"]
+        if isinstance(postings, _PackedPostings):
+            packed = (list(postings._index), postings._flat, postings._offsets)
+        else:
+            packed = _pack_postings(postings)
         _atomic_write_pickle(
             _dest,
-            {"key": key, "ids": idx["ids"], "postings": idx["postings"], "fields": fields},
+            {"key": key, "ids": idx["ids"], "postings": {"packed": packed}, "fields": fields},
         )
         _prune_trigram_cache(_dest)
     except Exception:
@@ -1154,6 +1164,61 @@ def _install_fields_cache(G: nx.Graph, fields) -> None:
         return
     if isinstance(fields, dict) and len(fields) == n:
         G.graph["_node_fields_cache"] = (n, fields)
+
+
+class _PackedPostings:
+    """`trigram -> node positions`, packed into one int32 buffer plus offsets.
+
+    The persisted index used to be a `dict[str, array('i')]`; unpickling 17.7k
+    array objects costs 31 ms of a cold process (medium 15.6 ms) where one buffer
+    costs half that, and a query touches only the ~10-50 trigrams of its terms, so
+    slicing the buffer on demand moves the rest of the work off the load path.
+    `get`, `len(postings[g])` and `g in postings` keep the interface `_trigram_hits`
+    and `_trigram_candidates` already use.
+    """
+
+    __slots__ = ("_flat", "_offsets", "_index")
+
+    def __init__(self, keys: list, flat, offsets) -> None:
+        self._flat = flat
+        self._offsets = offsets
+        self._index = {key: i for i, key in enumerate(keys)}
+
+    def __contains__(self, key: str) -> bool:
+        return key in self._index
+
+    def __getitem__(self, key: str):
+        i = self._index[key]
+        return self._flat[self._offsets[i]:self._offsets[i + 1]]
+
+    def __len__(self) -> int:
+        return len(self._index)
+
+    def get(self, key: str, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+
+def _pack_postings(postings):
+    """One int32 buffer + offsets for a freshly built `dict[str, array]`."""
+    keys = list(postings)
+    offsets = array("l", [0])
+    flat = array("i")
+    for key in keys:
+        flat.extend(postings[key])
+        offsets.append(len(flat))
+    return keys, flat, offsets
+
+
+def _unpack_postings(blob: dict):
+    """The persisted postings in their packed form (version 4+), or the raw dict."""
+    packed = blob.get("postings")
+    if isinstance(packed, dict) and "packed" in packed:
+        keys, flat, offsets = packed["packed"]
+        return _PackedPostings(keys, flat, offsets)
+    return packed
 
 
 def _get_trigram_index(G: nx.Graph) -> dict:
