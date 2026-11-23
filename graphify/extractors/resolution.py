@@ -2758,17 +2758,145 @@ def _collect_js_symbol_resolution_facts(paths: list[Path], facts: _SymbolResolut
         results = _js_facts_parallel(js_paths, workers)
         if results is not None:
             for per_file in results:
-                facts.declarations.extend(per_file.declarations)
-                facts.imports.extend(per_file.imports)
-                facts.aliases.extend(per_file.aliases)
-                facts.exports.extend(per_file.exports)
-                facts.star_exports.extend(per_file.star_exports)
-                facts.namespace_exports.extend(per_file.namespace_exports)
-                facts.uses.extend(per_file.uses)
-                facts.module_imports.extend(per_file.module_imports)
+                _extend_js_facts(facts, per_file)
             return
 
-    _collect_js_facts_into(js_paths, facts)
+    for path in js_paths:
+        _extend_js_facts(facts, _js_facts_one(path))
+
+
+def _extend_js_facts(target: _SymbolResolutionFacts, source: _SymbolResolutionFacts) -> None:
+    """Append one file's facts, preserving the serial pass's per-list order."""
+    target.declarations.extend(source.declarations)
+    target.imports.extend(source.imports)
+    target.aliases.extend(source.aliases)
+    target.exports.extend(source.exports)
+    target.star_exports.extend(source.star_exports)
+    target.namespace_exports.extend(source.namespace_exports)
+    target.uses.extend(source.uses)
+    target.module_imports.extend(source.module_imports)
+
+
+# --- JS/TS fact cache ---------------------------------------------------------
+# The fact pass re-reads, re-parses and re-walks every JS/TS file on every build,
+# including a warm one where the extraction of the same file came from the AST
+# cache (51 s of an 885 s warm full build). Same shape as the Python raw-facts
+# cache above — content hash under graphify-out/cache/jsfacts, schema-namespaced
+# — with one addition: a JS/TS fact carries RESOLVED module targets, so the key
+# is salted with the corpus digest the resolution ran against
+# (extract._js_resolution_digest). A run without that digest (relative inputs,
+# see extract._js_cache_bypassed) does not cache facts at all.
+_JS_FACTS_SCHEMA = 1
+_JS_FACTS_CTX: "tuple[Path, Path | None, str] | None" = None
+
+# (list attribute, fact class, which fields hold a path)
+_JS_FACT_ROWS: "tuple[tuple[str, type, tuple[str, ...]], ...]" = (
+    ("declarations", _SymbolDeclarationFact, ("file_path",)),
+    ("imports", _SymbolImportFact, ("file_path", "target_path")),
+    ("aliases", _SymbolAliasFact, ("file_path",)),
+    ("exports", _SymbolExportFact, ("file_path", "target_path")),
+    ("star_exports", _StarExportFact, ("file_path", "target_path")),
+    ("namespace_exports", _NamespaceExportFact, ("file_path", "target_path")),
+    ("uses", _SymbolUseFact, ("file_path",)),
+)
+
+
+def set_js_facts_cache_context(
+    root: Path, cache_root: "Path | None", salt: str | None
+) -> None:
+    """Point the fact cache at this run's corpus digest; None disables it."""
+    global _JS_FACTS_CTX
+    if salt is not None and os.environ.get("GRAPHIFY_JS_FACT_CACHE", "").strip().lower() in (
+        "0", "off", "none", "no",
+    ):
+        salt = None
+    _JS_FACTS_CTX = None if salt is None else (Path(root), cache_root, salt)
+
+
+def _js_facts_payload(facts: _SymbolResolutionFacts, root: Path) -> dict:
+    """Path-free JSON for one file's facts (the cache stores no machine layout)."""
+    import dataclasses as _dc
+
+    payload: dict[str, list] = {}
+    for name, _cls, path_fields in _JS_FACT_ROWS:
+        rows = []
+        for fact in getattr(facts, name):
+            row = []
+            for field in _dc.fields(fact):
+                value = getattr(fact, field.name)
+                if value is not None and field.name in path_fields:
+                    try:
+                        value = Path(value).relative_to(root).as_posix()
+                    except ValueError:
+                        value = str(value)
+                row.append(value)
+            rows.append(row)
+        payload[name] = rows
+    return payload
+
+
+def _js_facts_from_payload(payload: dict, root: Path) -> "_SymbolResolutionFacts | None":
+    import dataclasses as _dc
+
+    try:
+        facts = _SymbolResolutionFacts()
+        for name, cls, path_fields in _JS_FACT_ROWS:
+            target = getattr(facts, name)
+            width = len(_dc.fields(cls))
+            for row in payload.get(name) or ():
+                if not isinstance(row, list) or len(row) != width:
+                    return None  # shape changed under the same schema: recompute
+                args = []
+                for field, value in zip(_dc.fields(cls), row):
+                    if value is not None and field.name in path_fields:
+                        value = Path(root) / str(value)
+                    args.append(value)
+                target.append(cls(*args))
+        return facts
+    except Exception:
+        return None
+
+
+def _is_under(path: Path, root: Path) -> bool:
+    """Lexical parts-prefix test (no syscalls, no case folding)."""
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def _js_facts_one(path: Path) -> _SymbolResolutionFacts:
+    """One file's facts: from the cache when content + corpus match, else parsed."""
+    ctx = _JS_FACTS_CTX
+    if ctx is not None:
+        root, cache_root, salt = ctx
+        # A caller outside extract() (a library user, or a test that drives this
+        # pass directly) can leave a context from another corpus behind; only
+        # use it for files it actually covers.
+        if not _is_under(path, root):
+            facts = _SymbolResolutionFacts()
+            _collect_js_facts_into([path], facts)
+            return facts
+        from graphify.cache import load_derived_facts, save_derived_facts
+
+        cached = load_derived_facts(
+            path, root, cache_root, "jsfacts", _JS_FACTS_SCHEMA, salt=salt
+        )
+        if cached is not None:
+            got = _js_facts_from_payload(cached, root)
+            if got is not None:
+                return got
+        facts = _SymbolResolutionFacts()
+        _collect_js_facts_into([path], facts)
+        save_derived_facts(
+            path, _js_facts_payload(facts, root), root, cache_root,
+            "jsfacts", _JS_FACTS_SCHEMA, salt=salt,
+        )
+        return facts
+    facts = _SymbolResolutionFacts()
+    _collect_js_facts_into([path], facts)
+    return facts
 
 
 # A pool start is ~0.4 s per worker on Windows (spawn + grammar import), so the
@@ -2796,9 +2924,13 @@ def _js_fact_workers(n_files: int) -> int:
 
 def _js_facts_for_file_task(path_str: str) -> _SymbolResolutionFacts:
     """Pool task: one file's facts. Module level so spawn can pickle it."""
-    facts = _SymbolResolutionFacts()
-    _collect_js_facts_into([Path(path_str)], facts)
-    return facts
+    return _js_facts_one(Path(path_str))
+
+
+def _js_facts_worker_init(ctx) -> None:
+    """Pool initializer: hand workers this run's fact-cache context."""
+    global _JS_FACTS_CTX
+    _JS_FACTS_CTX = ctx
 
 
 def _js_facts_parallel(
@@ -2816,7 +2948,11 @@ def _js_facts_parallel(
         # Import not available (or raised): the serial pass is always correct.
         pass
     try:
-        with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=workers,
+            initializer=_js_facts_worker_init,
+            initargs=(_JS_FACTS_CTX,),
+        ) as pool:
             chunksize = max(1, len(js_paths) // (workers * 4))
             return list(
                 pool.map(
