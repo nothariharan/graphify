@@ -1268,13 +1268,32 @@ def load_cached(path: Path, root: Path = Path("."), kind: str = "ast",
 # target is gone is a miss and the file is extracted again.
 _CACHED_TARGETS_KEY = "_cached_target_files"
 
+# Directory -> its regular-file names, per run. A warm build re-validates the
+# recorded targets of every cache entry; without this each target cost a stat and
+# most targets share a handful of directories. Cleared at the start of extract()
+# (see clear_target_listing_cache) so a watch/MCP process re-reads a directory
+# that gained a file between builds.
+_DIR_LISTING_MEMO: "dict[str, frozenset[str]]" = {}
+
+
+def clear_target_listing_cache() -> None:
+    _DIR_LISTING_MEMO.clear()
+
 
 def _target_file_present(target: str, root: Path) -> bool:
     candidate = Path(target)
     if not candidate.is_absolute():
         candidate = Path(root) / candidate
     try:
-        return candidate.is_file()
+        parent = os.fspath(candidate.parent)
+        listing = _DIR_LISTING_MEMO.get(parent)
+        if listing is None:
+            with os.scandir(parent) as entries:
+                listing = frozenset(e.name for e in entries if e.is_file())
+            if len(_DIR_LISTING_MEMO) >= 100_000:
+                _DIR_LISTING_MEMO.clear()
+            _DIR_LISTING_MEMO[parent] = listing
+        return candidate.name in listing
     except (OSError, ValueError):
         return False
 

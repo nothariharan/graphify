@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from typing import Any, Callable
 
-from .cache import load_cached, save_cached
+from .cache import clear_target_listing_cache, load_cached, save_cached
 from .cargo_introspect import package_name
 from .security import redact_secrets
 from .mcp_ingest import extract_mcp_config, is_mcp_config_path
@@ -12080,6 +12080,9 @@ def extract(
     # The JS/TS fact pass re-parses these files once extraction is done; its
     # cache is keyed on the same corpus digest (see resolution._js_facts_one).
     set_js_facts_cache_context(root, cache_location, _JS_RESOLUTION_DIGEST)
+    # Per-run memo of directory listings used to re-validate cached cross-file
+    # targets: a watch/MCP process must re-read a directory that changed.
+    clear_target_listing_cache()
 
     # Phase 1: separate cached hits from uncached work
     per_file: list[dict | None] = [None] * total
