@@ -540,7 +540,8 @@ def _normalize_path(path: Path) -> Path:
     return Path(os.path.normpath(s))
 
 
-def file_hash(path: Path, root: Path = Path("."), cache_root: "Path | None" = None) -> str:
+def file_hash(path: Path, root: Path = Path("."), cache_root: "Path | None" = None,
+              *, content: bytes | None = None) -> str:
     """SHA256 of file contents + path relative to root.
 
     Uses a stat-based fastpath (size + mtime_ns) to skip full reads when the
@@ -548,6 +549,13 @@ def file_hash(path: Path, root: Path = Path("."), cache_root: "Path | None" = No
     stat changes, and when the recorded signature is not yet provably stable
     (see :func:`_stat_sig_fresh`) — so two different contents can never share a
     digest. Index is flushed atomically at process exit.
+
+    ``content`` lets a caller that has already read the file's raw bytes hand them
+    over instead of paying a second read on the miss path (the JS/TS fact cache
+    does that: it parses the bytes, then stores the entry). Only the raw bytes are
+    accepted — a transformed source (e.g. UTF-16 re-encoded by
+    ``_read_source_bytes``) would change the digest, so callers pass the bytes
+    only when they are the file's own encoding.
 
     Using the walked path relative to root keeps distinct symlink aliases from
     sharing an extraction entry while preserving portability across machines
@@ -635,10 +643,10 @@ def file_hash(path: Path, root: Path = Path("."), cache_root: "Path | None" = No
     # Captured BEFORE the read so the stamp can never post-date content that
     # changed while we were reading it (see _stat_sig_fresh).
     observed_at_ns = time.time_ns()
-    raw = src.read_bytes()
-    content = _body_content(raw) if src.suffix.lower() == ".md" else raw
+    raw = src.read_bytes() if content is None else content
+    body = _body_content(raw) if src.suffix.lower() == ".md" else raw
     h = hashlib.sha256()
-    h.update(content)
+    h.update(body)
     h.update(b"\x00")
     h.update(salt.encode())
     digest = h.hexdigest()
@@ -1525,7 +1533,8 @@ def _derived_facts_dir(root: Path, cache_root: "Path | None", kind: str,
 
 
 def load_derived_facts(path: Path, root: Path, cache_root: "Path | None",
-                       kind: str, schema: int, salt: str | None = None) -> "dict | None":
+                       kind: str, schema: int, salt: str | None = None,
+                       content: bytes | None = None) -> "dict | None":
     """Load a file's cached derived facts, keyed by the same content hash the
     AST cache uses, so an entry is valid exactly when the file is unchanged.
 
@@ -1536,10 +1545,11 @@ def load_derived_facts(path: Path, root: Path, cache_root: "Path | None",
     ``salt`` namespaces the key for a payload that also depends on something
     other than the file's bytes (the JS/TS fact cache folds in the corpus digest
     its module resolution ran against), so entries from another corpus state are
-    a miss rather than a stale replay.
+    a miss rather than a stale replay. ``content`` passes already-read raw bytes
+    through to :func:`file_hash` (see there).
     """
     try:
-        h = _salted_key(file_hash(path, root, cache_root=cache_root), salt)
+        h = _salted_key(file_hash(path, root, cache_root=cache_root, content=content), salt)
         entry = _derived_facts_dir(root, cache_root, kind, schema) / f"{h}.json"
         if entry.is_file():
             return json.loads(entry.read_text(encoding="utf-8"))
@@ -1550,17 +1560,20 @@ def load_derived_facts(path: Path, root: Path, cache_root: "Path | None",
 
 def save_derived_facts(path: Path, data: dict, root: Path,
                        cache_root: "Path | None", kind: str, schema: int,
-                       salt: str | None = None) -> None:
+                       salt: str | None = None,
+                       content: bytes | None = None) -> None:
     """Persist a file's derived facts atomically. Best-effort: a failure only
     means the next run recomputes them.
 
     The key is the content hash (same as the AST cache), so no mtime/config
     input needs to enter the filename; a caller whose payload depends on more
     than the file's bytes folds that into ``salt`` (see
-    :func:`load_derived_facts`) or ``schema``.
+    :func:`load_derived_facts`) or ``schema``. ``content`` is the file's raw
+    bytes when the caller already read them (the JS/TS fact pass parses them),
+    which skips a second read of every file.
     """
     try:
-        h = _salted_key(file_hash(path, root, cache_root=cache_root), salt)
+        h = _salted_key(file_hash(path, root, cache_root=cache_root, content=content), salt)
         target_dir = _derived_facts_dir(root, cache_root, kind, schema)
         entry = target_dir / f"{h}.json"
         fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=f"{h}.", suffix=".tmp")

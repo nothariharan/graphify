@@ -2075,7 +2075,7 @@ def _apply_symbol_resolution_facts(
             use_fact.file_path,
         )
 
-def _parse_js_tree(path: Path):
+def _parse_js_tree(path: Path, source: bytes | None = None):
     try:
         from tree_sitter import Language, Parser
         # .vue embeds the script in non-JS markup; mask it out and parse the
@@ -2086,7 +2086,7 @@ def _parse_js_tree(path: Path):
                 _read_source_text(path, warn=False)
             )
             source = masked.encode("utf-8")
-        else:
+        elif source is None:
             source = _read_source_bytes(path, warn=False)
         use_ts = effective_suffix(path) in (".ts", ".mts", ".cts") or (
             effective_suffix(path) == ".vue" and vue_lang not in ("js", "jsx")
@@ -2887,11 +2887,26 @@ def _js_facts_one(path: Path) -> _SymbolResolutionFacts:
             got = _js_facts_from_payload(cached, root)
             if got is not None:
                 return got
+        # One read instead of two: the bytes are hashed for the entry key and, when
+        # they are the file's own UTF-8 (the byte-preserving path of
+        # _read_source_bytes), parsed from the same buffer.
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            raw = None
+        parsed_source: bytes | None = None
+        if raw is not None and effective_suffix(path) != ".vue":
+            try:
+                raw.decode("utf-8")
+            except UnicodeDecodeError:
+                parsed_source = None
+            else:
+                parsed_source = raw
         facts = _SymbolResolutionFacts()
-        _collect_js_facts_into([path], facts)
+        _collect_js_facts_into([path], facts, parsed_source)
         save_derived_facts(
             path, _js_facts_payload(facts, root), root, cache_root,
-            "jsfacts", _JS_FACTS_SCHEMA, salt=salt,
+            "jsfacts", _JS_FACTS_SCHEMA, salt=salt, content=raw,
         )
         return facts
     facts = _SymbolResolutionFacts()
@@ -2965,7 +2980,9 @@ def _js_facts_parallel(
         return None
 
 
-def _collect_js_facts_into(paths: list[Path], facts: _SymbolResolutionFacts) -> None:
+def _collect_js_facts_into(
+    paths: list[Path], facts: _SymbolResolutionFacts, source_override: bytes | None = None
+) -> None:
     js_paths = [
         path for path in paths
         if effective_suffix(path) in _JS_CACHE_BYPASS_SUFFIXES
@@ -2975,10 +2992,11 @@ def _collect_js_facts_into(paths: list[Path], facts: _SymbolResolutionFacts) -> 
 
     # One parse per file, dropped before the next: holding every file's source and syntax tree
     # across the passes held the whole corpus (1.9 GB on Next.js). Class-member uses still follow
-    # all call uses, so every fact list keeps its order.
+    # all call uses, so every fact list keeps its order. ``source_override`` is the file's own
+    # bytes when the caller already read them (the fact cache hashes the same bytes).
     member_facts = _SymbolResolutionFacts()
     for path in js_paths:
-        parsed = _parse_js_tree(path)
+        parsed = _parse_js_tree(path, source_override)
         if parsed is None:
             continue
         source, root_node = parsed
