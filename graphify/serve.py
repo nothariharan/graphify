@@ -2390,7 +2390,7 @@ def _subgraph_to_text(G: nx.Graph, nodes: set[str], edges: list[tuple], token_bu
                 # carry several edges (e.g. contains + calls), each with its
                 # own metadata (#4500). The traversal records one entry per
                 # pair; expanding here keeps every relationship visible.
-                for d in edge_datas(G, u, v):
+                for d in _edge_datas_for(G, u, v):
                     # (u, v) is BFS/DFS visit order, not necessarily the true edge
                     # direction: on an undirected graph G.neighbors() walks callers
                     # and callees alike, so a caller->callee edge renders backwards
@@ -2580,6 +2580,120 @@ def _display_graph_path(graph_path: str) -> str:
             return p.as_posix()
     except (OSError, RuntimeError, ValueError):
         return str(graph_path)
+
+
+def _edge_row(d: dict, a, b) -> dict:
+    """One stored arc as the traversal view stores it: copied, direction defaulted."""
+    row = dict(d)
+    row["_src"] = d.get("_src", a)
+    row["_tgt"] = d.get("_tgt", b)
+    return row
+
+
+class _ViewProxy:
+    """The undirected traversal view's *interface*, without building the graph.
+
+    `_traversal_view` copies every stored arc into an undirected MultiGraph (556k
+    dict copies plus 278k adjacency dicts, 1.14 s of the 70k-node first query), but
+    the traversal itself runs off the persisted integer adjacency and the renderer
+    only looks up the edges it actually prints (2-3k). This proxy stands in for the
+    view: it answers `number_of_nodes()`, `nodes[...]`, `neighbors()`,
+    `is_directed()`, `graph` (its own cache dict, holding the learning overlay) and
+    `edge_datas(u, v)` -- the per-pair fold `_fill_view_edges` would have produced,
+    built on demand. Created only when the `serve+view` traversal sidecar is
+    present, so the degrees and adjacency come from that state instead of a build.
+    """
+
+    def __init__(self, G: nx.Graph, ids, pos, adj, tag: str) -> None:
+        self._G = G
+        self._n = G.number_of_nodes()
+        self._ids = ids
+        self._pos = pos
+        self._adj = adj
+        # Its own dict: the view's degree/adjacency caches must not collide with
+        # the loader's (they differ), but the overlay is display-only and shared.
+        self.graph = {"_graph_path": G.graph.get("_graph_path"),
+                      "_load_shape": G.graph.get("_load_shape"),
+                      "_learning_overlay": G.graph.get("_learning_overlay")}
+        self._gfy_traversal_tag = tag
+
+    def number_of_nodes(self) -> int:
+        return self._n
+
+    def is_directed(self) -> bool:
+        return False
+
+    def is_multigraph(self) -> bool:
+        return self._G.is_multigraph()
+
+    @property
+    def nodes(self):
+        return self._G.nodes
+
+    def neighbors(self, nid):
+        return [self._ids[p] for p in self._adj[self._pos[nid]]]
+
+    def edge_datas(self, u, v) -> "list[dict]":
+        """`edge_datas(_traversal_view(G), u, v)`, folded for this pair only.
+
+        The view merges every stored arc of a pair into one keydict, in
+        `G.edges()` order -- which is node-major, so the arcs of whichever
+        endpoint comes first in node order lead -- each a copy with `_src`/`_tgt`
+        defaulted to its stored endpoints; keys are sequential. `edge_datas`
+        returns the keydict's values, so this list is exactly that.
+        """
+        G = self._G
+        if u == v:
+            arcs = [(u, u, G.get_edge_data(u, u))]
+        elif self._pos[u] < self._pos[v]:
+            arcs = [(u, v, G.get_edge_data(u, v)), (v, u, G.get_edge_data(v, u))]
+        else:
+            arcs = [(v, u, G.get_edge_data(v, u)), (u, v, G.get_edge_data(u, v))]
+        rows: list[dict] = []
+        if G.is_multigraph():
+            for a, b, keydict in arcs:
+                for d in (keydict or {}).values():
+                    rows.append(_edge_row(d, a, b))
+            return rows
+        # Simple graph: the view keeps ONE dict per pair and merges every later
+        # arc into it, so the last arc's attrs (and its `_src`/`_tgt`) win.
+        merged = None
+        for a, b, d in arcs:
+            if d is None:
+                continue
+            row = _edge_row(d, a, b)
+            if merged is None:
+                merged = row
+            else:
+                merged.update(row)
+        return [merged] if merged is not None else []
+
+
+def _view_proxy(G: nx.Graph):
+    """A `_ViewProxy` for `G` when its view state is persisted, else None."""
+    if not G.is_directed():
+        return G  # `_traversal_view` returns the graph itself when undirected
+    tag = getattr(G, "_gfy_traversal_tag", None)
+    if not tag:
+        return None
+    cached = G.graph.get("_view_proxy")
+    if cached is not None:
+        return cached
+    proxy = _ViewProxy(G, [], {}, [], f"{tag}+view")
+    n = G.number_of_nodes()
+    if _adopt_traversal_state(proxy, n) is None:
+        return None  # no persisted state: the caller builds the real view
+    ids, pos, adj, _deg = proxy.graph["_adj_index"][1]
+    proxy._ids, proxy._pos, proxy._adj = ids, pos, adj
+    G.graph["_view_proxy"] = proxy
+    return proxy
+
+
+def _edge_datas_for(G, u, v) -> "list[dict]":
+    """`edge_datas`, routed through the proxy when the view was never built."""
+    if isinstance(G, _ViewProxy):
+        return G.edge_datas(u, v)
+    return edge_datas(G, u, v)
 
 
 def _fill_view_edges(H: nx.Graph, G: nx.Graph) -> None:
@@ -2793,7 +2907,13 @@ def _render_query(
     scores: dict[str, float] | None = None,
 ) -> str:
     resolved_filters, filter_source = _resolve_context_filters(question, context_filters)
-    traversal_graph = _filter_graph_by_context(_traversal_view(G), resolved_filters)
+    if resolved_filters:
+        traversal_graph = _filter_graph_by_context(_traversal_view(G), resolved_filters)
+    else:
+        # No filter: the view's degrees and integer adjacency are already persisted,
+        # so only the renderer's per-edge lookups need the fold -- per printed edge
+        # instead of all 556k. Falls back to the eager view without that state.
+        traversal_graph = _view_proxy(G) or _traversal_view(G)
     # The induced-edge completion is deferred: a broad query's node block always
     # overruns the budget, and then no EDGE line can print, so scanning the whole
     # subgraph for cross-edges would be thrown away (see `_Traversal`).

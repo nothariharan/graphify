@@ -510,6 +510,51 @@ def _reference_weakest_shortest_path(H, G, src, tgt):
     return chosen, len(paths), capped
 
 
+def test_lazy_view_proxy_folds_every_pair_like_the_eager_view(tmp_path, monkeypatch):
+    """The proxy must answer `edge_datas` exactly as the built traversal view does.
+
+    The view folds each pair's stored arcs (multigraph: one keydict entry per arc,
+    in `G.edges()` order with `_src`/`_tgt` defaulted; simple graph: one merged
+    dict, last arc wins), and the proxy has to reproduce that per pair because the
+    renderer's EDGE lines read it.
+    """
+    from graphify import load as L
+    from graphify.build import edge_datas
+
+    monkeypatch.setenv("GRAPHIFY_SNAPSHOT", "1")
+    for multi in (True, False):
+        G = nx.MultiDiGraph() if multi else nx.DiGraph()
+        for i in range(6):
+            G.add_node(f"n{i}", label=f"Node{i}()", source_file=f"pkg/f{i % 3}.py", file_type="code")
+        rnd = __import__("random").Random(3)
+        for a in range(6):
+            for b in range(6):
+                if a != b and rnd.random() < 0.5:
+                    G.add_edge(f"n{a}", f"n{b}", relation="calls", confidence="EXTRACTED")
+                    if multi and rnd.random() < 0.4:
+                        G.add_edge(f"n{a}", f"n{b}", relation="imports", confidence="INFERRED")
+        if multi:
+            G.add_edge("n0", "n0", relation="contains")
+        data = json_graph.node_link_data(G, edges="links")
+        data["directed"] = True
+        data["multigraph"] = multi
+        path = tmp_path / f"graph-{multi}.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+        loaded = L.load_graph(path, L.SERVE)
+        view = serve._traversal_view(loaded)          # eager, writes the view state
+        serve._traversal_index(view)
+        loaded.graph.pop("_view_proxy", None)
+        proxy = serve._view_proxy(loaded)
+        assert proxy is not None, "the persisted view state must be usable"
+        assert proxy.number_of_nodes() == loaded.number_of_nodes()
+        assert proxy.is_directed() is False
+
+        pairs = [(u, v) for u in view.nodes() for v in view[u]]
+        for u, v in pairs:
+            assert proxy.edge_datas(u, v) == edge_datas(view, u, v), (multi, u, v)
+
+
 def test_weakest_path_matches_networkx_enumeration():
     """The distance cutoff must not change which path (or route count) is chosen.
 
