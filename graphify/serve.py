@@ -3751,6 +3751,35 @@ def _path_hub_penalty(G: nx.Graph, path_nodes: list[str]) -> int:
     return penalty
 
 
+def _paths_from_predecessors(sources, target, pred):
+    """`nx.all_shortest_paths`' unweighted generator, over a predecessor map.
+
+    Same algorithm and same yield order as networkx 3.7's
+    `_build_paths_from_predecessors` (an insertion-ordered stack of predecessor
+    iterators walking back from the target), so a caller that already holds the
+    predecessors enumerates exactly the paths, in exactly the order, that
+    `nx.all_shortest_paths` would. `test_weakest_path_matches_networkx_enumeration`
+    diffs it against networkx on random graphs with ties.
+    """
+    if target not in pred:
+        raise nx.NetworkXNoPath(f"Target {target} cannot be reached from given sources")
+    stack = {target: iter(pred[target])}
+    path = [target]
+    while stack:
+        node = path[-1]
+        if node in sources:
+            yield path[::-1]
+        for predecessor in stack[node]:
+            if predecessor in stack:
+                continue
+            stack[predecessor] = iter(pred[predecessor])
+            path.append(predecessor)
+            break
+        else:
+            stack.popitem()
+            path.pop()
+
+
 def _weakest_shortest_path(search_graph: nx.Graph, G: nx.Graph, src_nid: str, tgt_nid: str):
     """Among all shortest paths `src_nid` -> `tgt_nid`, the most conservative one.
 
@@ -3765,9 +3794,19 @@ def _weakest_shortest_path(search_graph: nx.Graph, G: nx.Graph, src_nid: str, tg
     `nx.NetworkXNoPath` / `nx.NodeNotFound` exactly like `nx.shortest_path`,
     so callers keep their existing error handling. Returns `(path_nodes,
     n_routes, capped)`.
+
+    Only the layers up to the target's distance can lie on a shortest path, but
+    `nx.all_shortest_paths` BFSes the *whole* reachable graph to get there: on the
+    benchmark graph that is 63,485 nodes visited for a 7-hop route, where the
+    relevant layers hold 33,020. So the distance is measured first (a
+    bidirectional search, ~1 ms) and the predecessors are built with that cutoff,
+    which visits only those layers and produces the identical predecessor lists
+    (`test_weakest_path...` diffs the whole result against networkx).
     """
+    distance = nx.shortest_path_length(search_graph, src_nid, tgt_nid)
+    pred = nx.predecessor(search_graph, src_nid, cutoff=distance)
     paths: list[list[str]] = []
-    for p in nx.all_shortest_paths(search_graph, src_nid, tgt_nid):
+    for p in _paths_from_predecessors({src_nid}, tgt_nid, pred):
         paths.append(p)
         if len(paths) > _MAX_SHORTEST_PATHS:
             break

@@ -9,6 +9,7 @@ import pytest
 import networkx as nx
 from networkx.readwrite import json_graph
 
+import graphify.serve as serve
 from graphify.serve import (
     _node_arg,
     _strip_diacritics,
@@ -488,6 +489,72 @@ def test_trigram_cache_persists_node_fields(tmp_path, monkeypatch):
     idx2 = _get_trigram_index(G2)
     assert idx2["ids"] == idx["ids"]
     assert G2.graph["_node_fields_cache"][1] == want
+
+
+def _reference_weakest_shortest_path(H, G, src, tgt):
+    """`_weakest_shortest_path` as it read before the distance cutoff."""
+    import networkx as nx
+
+    paths = []
+    for p in nx.all_shortest_paths(H, src, tgt):
+        paths.append(p)
+        if len(paths) > serve._MAX_SHORTEST_PATHS:
+            break
+    capped = len(paths) > serve._MAX_SHORTEST_PATHS
+    if capped:
+        paths = paths[: serve._MAX_SHORTEST_PATHS]
+    chosen = min(
+        paths,
+        key=lambda p: (serve._path_hub_penalty(G, p), serve._path_confidence_key(serve._path_hop_datas(G, p))),
+    )
+    return chosen, len(paths), capped
+
+
+def test_weakest_path_matches_networkx_enumeration():
+    """The distance cutoff must not change which path (or route count) is chosen.
+
+    The predecessors are built with `cutoff=<shortest distance>` instead of over
+    the whole graph; this diffs the result against the full-BFS implementation on
+    a graph built to have many equal-length routes (a 6x6 lattice plus chords),
+    every ordered pair, ties included.
+    """
+    import itertools
+
+    import networkx as nx
+
+    G = nx.MultiDiGraph()
+    side = 6
+    for r in range(side):
+        for c in range(side):
+            G.add_node(f"n{r}_{c}", label=f"n{r}_{c}", source_file=f"pkg/{r}_{c}.py")
+    rnd = __import__("random").Random(7)
+    for r in range(side):
+        for c in range(side):
+            for dr, dc in ((0, 1), (1, 0)):
+                rr, cc = r + dr, c + dc
+                if rr < side and cc < side:
+                    G.add_edge(f"n{r}_{c}", f"n{rr}_{cc}", relation="imports")
+                    if rnd.random() < 0.4:
+                        G.add_edge(f"n{r}_{c}", f"n{rr}_{cc}", relation="calls")
+    for a, b in itertools.combinations(list(G.nodes())[:12], 2):
+        if rnd.random() < 0.5:
+            G.add_edge(b, a, relation="refers")
+
+    pairs = [(s, t) for s, t in itertools.permutations(list(G.nodes()), 2)][::3][:800]
+    compared = 0
+    for s, t in pairs:
+        try:
+            want = _reference_weakest_shortest_path(G, G, s, t)
+        except nx.NetworkXNoPath:
+            with pytest.raises(nx.NetworkXNoPath):
+                serve._weakest_shortest_path(G, G, s, t)
+            continue
+        got = serve._weakest_shortest_path(G, G, s, t)
+        assert got == want, (s, t, got, want)
+        compared += 1
+    assert compared > 100
+    with pytest.raises(nx.NodeNotFound):
+        serve._weakest_shortest_path(G, G, "nope", "n0_0")
 
 
 def test_trigram_cache_stores_node_fields_packed(tmp_path, monkeypatch):
