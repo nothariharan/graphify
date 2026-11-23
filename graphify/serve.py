@@ -14,7 +14,7 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from pathlib import Path
 import threading
-from typing import NamedTuple
+from typing import Callable, NamedTuple, cast
 import networkx as nx
 from graphify.security import sanitize_label, check_graph_file_size_cap, _CONTROL_CHAR_RE
 from graphify.build import _CONFIDENCE_RANK, edge_datas, edge_evidence
@@ -2669,8 +2669,14 @@ class _ViewProxy:
         return [merged] if merged is not None else []
 
 
-def _view_proxy(G: nx.Graph):
-    """A `_ViewProxy` for `G` when its view state is persisted, else None."""
+def _view_proxy(G: nx.Graph) -> "nx.Graph | None":
+    """A `_ViewProxy` for `G` when its view state is persisted, else None.
+
+    Typed as a graph: the proxy is a duck-typed stand-in for the traversal view,
+    implementing exactly the members the traversal and renderer read
+    (`number_of_nodes`, `nodes`, `neighbors`, `is_directed`, `graph`,
+    `edge_datas`), so the cast below is the single place that is asserted.
+    """
     if not G.is_directed():
         return G  # `_traversal_view` returns the graph itself when undirected
     tag = getattr(G, "_gfy_traversal_tag", None)
@@ -2686,7 +2692,7 @@ def _view_proxy(G: nx.Graph):
     ids, pos, adj, _deg = proxy.graph["_adj_index"][1]
     proxy._ids, proxy._pos, proxy._adj = ids, pos, adj
     G.graph["_view_proxy"] = proxy
-    return proxy
+    return cast("nx.Graph", proxy)
 
 
 def _edge_datas_for(G, u, v) -> "list[dict]":
