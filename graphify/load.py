@@ -103,6 +103,16 @@ def load_graph(graph_path, shape: str = SERVE) -> nx.Graph:
         except Exception:
             pass
     G.graph["_load_shape"] = shape
+    # Tag for the persisted traversal state (per-node degrees + the integer
+    # adjacency index). It is an attribute on the graph OBJECT, not a key in
+    # `G.graph`: a subgraph derived from this graph must not inherit the tag,
+    # because its degrees are not the file's, and an inherited key would make it
+    # read -- and then overwrite -- the whole file's entry. The traversal view
+    # tags itself explicitly (`serve._traversal_view`).
+    try:
+        G._gfy_traversal_tag = shape
+    except Exception:
+        pass
     return G
 
 

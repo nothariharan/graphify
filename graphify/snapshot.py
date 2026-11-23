@@ -58,6 +58,15 @@ def search_path(graph_path, mode: str) -> Path:
     return p.with_name(p.name + SEARCH_SUFFIX.format(mode=mode))
 
 
+TRAVERSAL_SUFFIX = ".gfy-{tag}-traversal.pkl"
+
+
+def traversal_path(graph_path, tag: str) -> Path:
+    """The persisted degrees + integer adjacency for one graph shape."""
+    p = Path(graph_path)
+    return p.with_name(p.name + TRAVERSAL_SUFFIX.format(tag=tag))
+
+
 def _sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -221,5 +230,50 @@ def store_search_graph(graph_path, H, mode: str) -> None:
     try:
         key = file_key(graph_path)
         _atomic_pickle(search_path(graph_path, mode), {"key": key, "H": H})
+    except Exception:
+        pass
+
+
+# The persisted traversal state. Bump when the payload shape changes; the shape
+# tag is in the filename, so an entry for another shape is never read.
+TRAVERSAL_VERSION = 1
+
+
+def load_traversal(graph_path, tag: str):
+    """`(ids, adj, deg_list, hub_threshold)` for this file and shape tag, or None.
+
+    Degrees and the integer adjacency are a pure function of the nodes and links
+    of graph.json plus the load shape (an undirected fold has different degrees
+    than the arcs it came from), so the same (mtime_ns, size, sha256) key applies
+    and `tag` selects the shape. serve rebuilds and re-stores on any miss.
+    """
+    if not enabled():
+        return None
+    try:
+        key = file_key(graph_path)
+        blob = _read(traversal_path(graph_path, tag))
+        if not _valid(blob, key) or blob.get("v") != TRAVERSAL_VERSION:
+            return None
+        return blob["ids"], blob["adj"], blob["deg_list"], blob["hub_threshold"]
+    except Exception:
+        return None
+
+
+def store_traversal(graph_path, tag: str, ids, adj, deg_list, hub_threshold) -> None:
+    if not enabled():
+        return
+    try:
+        key = file_key(graph_path)
+        _atomic_pickle(
+            traversal_path(graph_path, tag),
+            {
+                "key": key,
+                "v": TRAVERSAL_VERSION,
+                "ids": ids,
+                "adj": adj,
+                "deg_list": deg_list,
+                "hub_threshold": hub_threshold,
+            },
+        )
     except Exception:
         pass

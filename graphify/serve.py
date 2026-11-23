@@ -697,6 +697,80 @@ def _node_data(G: nx.Graph) -> list[dict]:
     return data
 
 
+def _compute_degrees(G: nx.Graph) -> dict[str, int]:
+    """`dict(G.degree())` in one networkx pass (the seam tests replace).
+
+    On the 70k-node MultiGraph this costs ~0.36 s: networkx's DegreeView sums
+    each node's adjacency (all 556k stored arcs, folded per pair) per node.
+    """
+    return dict(G.degree())
+
+
+def _traversal_sidecar_tag(G: nx.Graph) -> "str | None":
+    """The persisted traversal-state entry this graph may use, or None.
+
+    Degrees and adjacency order depend on the load shape (the undirected fold has
+    a different degree sequence than the arcs it came from) and on being the
+    traversal view rather than the loaded graph, so the tag is `<shape>` or
+    `<shape>+view`. Only an object tagged by `load.load_graph` (which validates
+    the shape) or by `_traversal_view` has one; a subgraph derived from either is
+    a new object and deliberately gets neither, because its degrees are not the
+    file's -- reading the entry would be wrong and writing it would poison the
+    file's.
+    """
+    tag = getattr(G, "_gfy_traversal_tag", None)
+    return tag if isinstance(tag, str) and tag else None
+
+
+def _graph_source_path(G: nx.Graph):
+    return G.graph.get("_graph_path") or getattr(G, "_gfy_graph_source", None)
+
+
+def _adopt_traversal_state(G: nx.Graph, n: int) -> "tuple[dict[str, int], int] | None":
+    """Install persisted degrees + adjacency on this graph, or None on a miss.
+
+    One read serves both `_degree_data` and `_traversal_index` (they ask for the
+    same state), so the second caller finds the other cache already filled. Any
+    mismatch -- a graph that grew since the entry was written, a shape with no
+    entry, snapshot off -- is a miss and the caller recomputes.
+    """
+    tag = _traversal_sidecar_tag(G)
+    path = _graph_source_path(G)
+    if tag is None or not path:
+        return None
+    try:
+        from graphify import snapshot as _snapshot
+        state = _snapshot.load_traversal(path, tag)
+    except Exception:
+        return None
+    if state is None:
+        return None
+    ids, adj, deg_list, hub_threshold = state
+    if not (len(ids) == len(adj) == len(deg_list) == n):
+        return None
+    degrees = dict(zip(ids, deg_list))
+    if len(degrees) != n:
+        return None
+    G.graph["_degree_cache"] = (n, degrees, hub_threshold)
+    if G.graph.get("_adj_index") is None:
+        pos = {nid: i for i, nid in enumerate(ids)}
+        G.graph["_adj_index"] = (n, (ids, pos, adj, deg_list))
+    return degrees, hub_threshold
+
+
+def _store_traversal_state(G: nx.Graph, ids, adj, deg_list, hub_threshold) -> None:
+    """Persist the state `_traversal_index` just built. Never raises."""
+    tag = _traversal_sidecar_tag(G)
+    path = _graph_source_path(G)
+    if tag is None or not path:
+        return
+    try:
+        from graphify import snapshot as _snapshot
+        _snapshot.store_traversal(path, tag, ids, adj, deg_list, hub_threshold)
+    except Exception:
+        pass
+
+
 def _degree_data(G: nx.Graph) -> tuple[dict[str, int], int]:
     """Per-node degree and the BFS/DFS hub threshold, computed once per graph.
 
@@ -708,12 +782,20 @@ def _degree_data(G: nx.Graph) -> tuple[dict[str, int], int]:
     serving stale degrees; serve itself never mutates a loaded graph. (The
     guard deliberately does not call `number_of_edges()`: networkx computes it
     in O(N), and a guard must not cost a scan.)
+
+    A cold process also reads the state `_traversal_index` persists beside
+    graph.json (see `_adopt_traversal_state`): the pass above is ~0.36 s on the
+    70k-node graph and a query always needs it, so every CLI query and every
+    server's first answer paid it once per process.
     """
     cached = G.graph.get("_degree_cache")
     n = G.number_of_nodes()
     if cached is not None and cached[0] == n:
         return cached[1], cached[2]
-    degrees = dict(G.degree())
+    adopted = _adopt_traversal_state(G, n)
+    if adopted is not None:
+        return adopted
+    degrees = _compute_degrees(G)
     values = list(degrees.values())
     if values:
         values.sort()
@@ -1926,13 +2008,18 @@ def _traversal_index(G: nx.Graph):
     n = G.number_of_nodes()
     if cached is not None and cached[0] == n:
         return cached[1]
+    degrees, hub_threshold = _degree_data(G)
+    cached = G.graph.get("_adj_index")
+    if cached is not None and cached[0] == n:
+        return cached[1]  # adopted from the sidecar by `_degree_data`
     ids = list(G.nodes())
     pos = {nid: i for i, nid in enumerate(ids)}
     adj = [[pos[nb] for nb in G.neighbors(nid)] for nid in ids]
-    degrees, _hub = _degree_data(G)
     deg_list = [degrees[nid] for nid in ids]
     index = (ids, pos, adj, deg_list)
     G.graph["_adj_index"] = (n, index)
+    # The same state a cold process would rebuild: persist it per graph shape.
+    _store_traversal_state(G, ids, adj, deg_list, hub_threshold)
     return index
 
 
@@ -2591,6 +2678,14 @@ def _traversal_view(G: nx.Graph) -> nx.Graph:
     # the (node, edge) guard, which could match by coincidence.
     H.graph.pop("_degree_cache", None)
     H.graph.pop("_adj_index", None)
+    # ... and so is the persisted traversal state they were built from: the view
+    # gets its own entry, tagged so it can never be served the loader's degrees.
+    parent_tag = getattr(G, "_gfy_traversal_tag", None)
+    if parent_tag:
+        try:
+            H._gfy_traversal_tag = f"{parent_tag}+view"
+        except Exception:
+            pass
     _fill_view_edges(H, G)
     G.graph["_traversal_view"] = H
     return H

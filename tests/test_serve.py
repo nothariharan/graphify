@@ -26,6 +26,8 @@ from graphify.serve import (
     _node_search_text,
     _node_fields,
     _PackedNodeFields,
+    _degree_data,
+    _traversal_index,
     _get_trigram_index,
     _trigram_candidates,
     _filter_graph_by_context,
@@ -524,6 +526,65 @@ def test_trigram_cache_stores_node_fields_packed(tmp_path, monkeypatch):
     assert view == want
     assert view["nul"].label_len == len("Odd\x00Label")
     assert list(view) == list(want)
+
+
+def test_traversal_state_persisted_and_adopted(tmp_path, monkeypatch):
+    """A cold process must not rebuild degrees/adjacency (~0.6 s on 70k nodes).
+
+    Both are a pure function of the file plus the load shape, so `_traversal_index`
+    persists them beside graph.json and `_degree_data` adopts them. Proven the
+    hard way: the second graph object makes the recompute path raise.
+    """
+    from graphify import load as L
+
+    monkeypatch.setenv("GRAPHIFY_SNAPSHOT", "1")
+    path = _write_graph_file(tmp_path)
+
+    G = L.load_graph(path, L.CLI)
+    degrees, hub_threshold = _degree_data(G)
+    ids, _pos, adj, deg_list = _traversal_index(G)      # builds and persists
+    assert list(tmp_path.glob("graph.json.gfy-cli-traversal.pkl")), "state not persisted"
+
+    G2 = L.load_graph(path, L.CLI)
+
+    def _boom(_G):
+        raise AssertionError("degrees were recomputed despite a persisted entry")
+
+    monkeypatch.setattr("graphify.serve._compute_degrees", _boom)
+    assert _degree_data(G2) == (degrees, hub_threshold)
+    ids2, _pos2, adj2, deg_list2 = _traversal_index(G2)
+    assert (ids2, adj2, deg_list2) == (ids, adj, deg_list)
+
+
+def test_traversal_state_is_per_shape_and_guarded_by_size(tmp_path, monkeypatch):
+    """A shape (or a graph that grew) must not be served another entry's degrees."""
+    import graphify.serve as serve_mod
+    from graphify import load as L
+
+    monkeypatch.setenv("GRAPHIFY_SNAPSHOT", "1")
+    path = _write_graph_file(tmp_path)
+    _traversal_index(L.load_graph(path, L.CLI))          # writes the cli entry
+
+    calls = []
+    real = serve_mod._compute_degrees
+
+    def _counting(G):
+        calls.append(1)
+        return real(G)
+
+    monkeypatch.setattr("graphify.serve._compute_degrees", _counting)
+
+    # A different shape has different degrees: it must compute its own.
+    _degree_data(L.load_graph(path, L.QUERY))
+    assert calls, "the query shape was served the cli shape's degrees"
+
+    # A graph that grew past the entry's node count is a miss, not stale data.
+    calls.clear()
+    grown = _make_big_graph()
+    grown.add_node("extra", label="ZebraQuokkaWidgetTwo", source_file="zoo/two.py")
+    _write_graph_file(tmp_path, grown)
+    _degree_data(L.load_graph(path, L.CLI))
+    assert calls, "a graph that grew was served the smaller graph's degrees"
 
 
 def test_trigram_cache_fields_survive_a_new_generation(tmp_path, monkeypatch):
