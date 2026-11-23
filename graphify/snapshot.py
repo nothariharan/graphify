@@ -154,6 +154,33 @@ def load_graph(graph_path, shape: str = "serve"):
         return None
 
 
+# `G.graph` entries a sidecar may carry. Everything a file's own `graph` payload
+# holds (no leading underscore) is durable by definition; of OUR markers only the
+# ones a reader needs are. The rest -- absolute paths, per-machine caches, the
+# learning overlay, the trigram index -- must never be persisted: they either leak
+# a path into a committed file (#1789) or go stale without the graph changing.
+_DURABLE_GRAPH_MARKERS = frozenset({
+    "_load_shape",        # which loader built this graph (serve._path_search_graph)
+    "_logical_directed",  # the file's own direction flag (serve reporting)
+    "_built_at_commit",   # build provenance (#3354)
+    "_legacy_ids",        # pre-#1504 id note, popped by load.load_graph
+})
+
+
+def _durable_graph_dict(graph: dict) -> dict:
+    """The subset of `G.graph` a sidecar is allowed to replay.
+
+    An allowlist rather than a denylist of the three keys known today: a new cache
+    or path stashed on `G.graph` later cannot silently become persistent state.
+    Keys from the graph file itself carry no leading underscore and always pass.
+    """
+    return {
+        key: value
+        for key, value in graph.items()
+        if not (isinstance(key, str) and key.startswith("_")) or key in _DURABLE_GRAPH_MARKERS
+    }
+
+
 def store_graph(graph_path, G, shape: str = "serve") -> None:
     if not enabled():
         return
@@ -163,14 +190,14 @@ def store_graph(graph_path, G, shape: str = "serve") -> None:
         # in G.edges() order, which reorders equally-ranked neighbours inside one
         # adjacency list. `explain` keeps tie breaks in adjacency order, so the
         # copy silently changed which of two same-file references printed first.
-        saved = {}
-        for k in ("_learning_overlay", "_graph_path", "_trigram_index"):
-            if k in G.graph:
-                saved[k] = G.graph.pop(k)
+        # `G.graph` is swapped for its durable subset for the duration of the dump
+        # and restored afterwards, so the live graph is untouched.
+        saved = G.graph
+        G.graph = _durable_graph_dict(saved)
         try:
             blob = pickle.dumps({"key": key, "G": G}, protocol=5)
         finally:
-            G.graph.update(saved)
+            G.graph = saved
         _atomic_write_bytes(struct_path(graph_path, shape), blob)
     except Exception:
         pass

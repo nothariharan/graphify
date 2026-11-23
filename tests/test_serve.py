@@ -699,6 +699,68 @@ def test_traversal_state_is_per_shape_and_guarded_by_size(tmp_path, monkeypatch)
     assert calls, "a graph that grew was served the smaller graph's degrees"
 
 
+def test_struct_sidecar_persists_only_durable_graph_keys(tmp_path, monkeypatch):
+    """A sidecar may replay the file's own graph payload and our reading markers,
+    never per-machine state: paths, caches or the learning overlay.
+
+    This is the hardening that has to land before `GRAPHIFY_SNAPSHOT` could be a
+    default (TODO.md item 3): a denylist would let the next cache on `G.graph`
+    become persistent state, and `#1789` was exactly an absolute path (with the OS
+    username in it) reaching a committed file.
+    """
+    import pickle
+
+    from graphify import load as L
+    from graphify import snapshot as S
+
+    monkeypatch.setenv("GRAPHIFY_SNAPSHOT", "1")
+    G = _make_big_graph()
+    G.graph["built_at_commit"] = "abc1234"          # from the file: durable
+    G.graph["_load_shape"] = "cli"                  # our marker: durable
+    G.graph["_learning_overlay"] = {"id0": {"why": "overlaid"}}
+    G.graph["_graph_path"] = "C:/Users/someone/secret/graph.json"
+    G.graph["_trigram_index"] = {"ids": [], "postings": {}, "set_cache": {}}
+    G.graph["_node_fields_cache"] = (1, {})
+    G.graph["_degree_cache"] = (1, {}, 50)
+
+    path = _write_graph_file(tmp_path, G)
+    sidecar = S.struct_path(path, "cli")
+    S.store_graph(path, G, shape="cli")
+    blob = pickle.loads(sidecar.read_bytes())["G"]
+
+    assert blob.graph["built_at_commit"] == "abc1234"
+    assert blob.graph["_load_shape"] == "cli"
+    for leaked in ("_learning_overlay", "_graph_path", "_trigram_index",
+                   "_node_fields_cache", "_degree_cache"):
+        assert leaked not in blob.graph, f"{leaked} reached the sidecar"
+    # the live graph is untouched by the dump
+    assert G.graph["_graph_path"].endswith("graph.json")
+    assert G.graph["_learning_overlay"] == {"id0": {"why": "overlaid"}}
+
+
+def test_struct_sidecar_reload_rereads_the_learning_overlay(tmp_path, monkeypatch):
+    """The overlay is display-only and re-read on every load, so a sidecar written
+    with one attached must not replay it for a later process that removed it."""
+    from graphify import load as L
+    from graphify.reflect import LEARNING_SIDECAR_NAME
+    import json
+
+    monkeypatch.setenv("GRAPHIFY_SNAPSHOT", "1")
+    path = _write_graph_file(tmp_path)
+    (tmp_path / LEARNING_SIDECAR_NAME).write_text(
+        json.dumps({"nodes": {"id0": {"source_file": "pkg/item_0.py", "why": "overlaid"}}}),
+        encoding="utf-8",
+    )
+    G = serve._load_graph(str(path))          # the server read: overlay attached
+    assert G.graph.get("_learning_overlay")
+    view = serve._traversal_view(G)            # fills + stores the serve shape view
+    assert view is not G
+
+    (tmp_path / LEARNING_SIDECAR_NAME).unlink()
+    G2 = serve._load_graph(str(path))
+    assert not G2.graph.get("_learning_overlay"), "a stale overlay was replayed"
+
+
 def test_trigram_cache_stores_postings_packed(tmp_path, monkeypatch):
     """Version 4 persists the postings as one buffer + offsets, decoded per read.
 
