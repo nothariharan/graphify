@@ -11481,123 +11481,11 @@ def _safe_extract_with_xaml_root(extractor, path: Path, root: Path) -> dict:
         set_active_scan_root(previous_root)
 
 
-def _worker_init(language_overrides: dict[str, str], js_resolution_digest: str | None = None) -> None:
+def _worker_init(language_overrides: dict[str, str]) -> None:
     """Pool initializer. Under ``spawn`` a worker re-imports the package and
     starts with no overrides; hand it the parent's so `_get_extractor` and the
-    cache key agree across processes (#2961). The JS/TS cache salt is passed for
-    the same reason: the worker writes the entries the parent will look up."""
-    global _JS_RESOLUTION_DIGEST
+    cache key agree across processes (#2961)."""
     set_language_overrides(language_overrides)
-    _JS_RESOLUTION_DIGEST = js_resolution_digest
-
-
-# Set on every extract() run (and handed to pool workers): the digest of every
-# input a JS/TS extraction result depends on besides its own bytes.
-_JS_RESOLUTION_DIGEST: str | None = None
-
-# Files that steer JS/TS module resolution: a tsconfig chain supplies path
-# aliases and baseUrl, package.json supplies `imports`/`workspaces`, and a
-# pnpm workspace file supplies the package roots (#4740, #5017).
-_JS_RESOLUTION_MANIFEST_NAMES = frozenset({
-    "jsconfig.json", "package.json", "pnpm-workspace.yaml",
-})
-_TS_CONFIG_NAME_RE = re.compile(r"^tsconfig(\.[^/\\]+)?\.json$")
-
-
-def _is_js_resolution_manifest_name(name: str) -> bool:
-    return name in _JS_RESOLUTION_MANIFEST_NAMES or bool(_TS_CONFIG_NAME_RE.match(name))
-
-
-def _js_resolution_digest(paths: list[Path], root: Path) -> str:
-    """Digest every input a JS/TS extraction reads besides the file's own bytes.
-
-    A `.ts` result embeds resolved module paths: which sibling extension exists,
-    what a tsconfig alias maps to, which workspace package root wins. Keying its
-    cache entry on content alone would replay a resolution after any of that
-    changed, which is why JS/TS used to bypass the AST cache entirely. This
-    digest names the corpus it resolved against — the sorted file list plus the
-    bytes of every resolution manifest — so a hit can only replay a resolution
-    that is still valid.
-    """
-    h = hashlib.sha256()
-    rels: list[str] = []
-    for p in paths:
-        try:
-            rels.append(p.relative_to(root).as_posix())
-        except ValueError:
-            rels.append(str(p))
-    rels.sort()
-    h.update("\n".join(rels).encode("utf-8", "surrogatepass"))
-    for p in paths:
-        if not _is_js_resolution_manifest_name(p.name):
-            continue
-        try:
-            body = p.read_bytes()
-        except OSError:
-            continue
-        h.update(b"\x00")
-        h.update(str(p).encode("utf-8", "surrogatepass"))
-        h.update(b"\x00")
-        h.update(body)
-    # A sub-corpus scan (or an `--out` run) can resolve through a tsconfig or
-    # workspace manifest ABOVE the scan root; resolution walks up until it finds
-    # one. Hash the ancestor chain's manifests too, so that case cannot replay.
-    try:
-        ancestors = list(root.parents)
-    except (OSError, RuntimeError):
-        ancestors = []
-    for directory in ancestors:
-        for name in sorted(_JS_RESOLUTION_MANIFEST_NAMES):
-            candidate = directory / name
-            try:
-                if not candidate.is_file():
-                    continue
-                body = candidate.read_bytes()
-            except OSError:
-                continue
-            h.update(b"\x00")
-            h.update(str(candidate).encode("utf-8", "surrogatepass"))
-            h.update(b"\x00")
-            h.update(body)
-        for candidate in sorted(directory.glob("tsconfig*.json")):
-            if not _TS_CONFIG_NAME_RE.match(candidate.name):
-                continue
-            try:
-                body = candidate.read_bytes()
-            except OSError:
-                continue
-            h.update(b"\x00")
-            h.update(str(candidate).encode("utf-8", "surrogatepass"))
-            h.update(b"\x00")
-            h.update(body)
-    return h.hexdigest()[:32]
-
-
-def _ast_cache_salt(path: Path) -> str | None:
-    """Cache salt for one file: the language-override salt, plus — for JS/TS —
-    the corpus digest its resolution was computed against."""
-    lang = cache_salt(path)
-    if effective_suffix(path) not in _JS_CACHE_BYPASS_SUFFIXES:
-        return lang
-    if _JS_RESOLUTION_DIGEST is None:
-        return lang  # JS bypassed this run (_js_cache_bypassed)
-    return f"{lang}|js:{_JS_RESOLUTION_DIGEST}" if lang else f"js:{_JS_RESOLUTION_DIGEST}"
-
-
-def _js_cache_bypassed(path: Path) -> bool:
-    """True for a JS/TS file that must not use the AST cache this run.
-
-    Cached entries store root-relative paths and are re-anchored on load, which
-    is only known-good when this run was handed absolute inputs (#2630: relative
-    inputs from a CWD above the root re-anchor to paths naming no file, and the
-    id remap that follows then differs from a cold run). So a run with any
-    relative input keeps the old bypass for JS/TS, and the cache is used only
-    when the whole input set is absolute.
-    """
-    return (
-        effective_suffix(path) in _JS_CACHE_BYPASS_SUFFIXES
-        and _JS_RESOLUTION_DIGEST is None
-    )
 
 
 def _extract_single_file(args: tuple) -> tuple[int, dict]:
@@ -11624,14 +11512,11 @@ def _extract_single_file(args: tuple) -> tuple[int, dict]:
     root = Path(root_str)
     cache_location = Path(cache_location_str)
     _raise_recursion_limit()
-    # JS/TS results are cached too now: their salt carries the corpus digest
-    # their resolution was computed against (`_ast_cache_salt`), so a hit can
-    # only replay a resolution that is still valid.
-    bypass_cache = _js_cache_bypassed(path)
+    bypass_cache = effective_suffix(path) in _JS_CACHE_BYPASS_SUFFIXES
 
     # Check cache first (avoid re-extraction)
     if not bypass_cache:
-        cached = load_cached(path, root, cache_root=cache_location, salt=_ast_cache_salt(path))
+        cached = load_cached(path, root, cache_root=cache_location, salt=cache_salt(path))
         if cached is not None:
             return idx, cached
 
@@ -11648,7 +11533,7 @@ def _extract_single_file(args: tuple) -> tuple[int, dict]:
     # An intentional decline or virtual workspace root (result.get("skipped"))
     # is cached so repeat runs do not re-extract and re-report it (#3910).
     if not bypass_cache and "error" not in result and (result.get("nodes") or result.get("skipped")):
-        save_cached(path, result, root, cache_root=cache_location, salt=_ast_cache_salt(path))
+        save_cached(path, result, root, cache_root=cache_location, salt=cache_salt(path))
     return idx, result
 
 
@@ -11777,7 +11662,7 @@ def _extract_parallel(
         with concurrent.futures.ProcessPoolExecutor(
             max_workers=max_workers,
             initializer=_worker_init,
-            initargs=(get_language_overrides(), _JS_RESOLUTION_DIGEST),
+            initargs=(get_language_overrides(),),
         ) as pool:
             futures = {
                 pool.submit(_extract_single_file, item): pos
@@ -11882,13 +11767,13 @@ def _extract_sequential(
         if extractor is None:
             per_file[idx] = {"nodes": [], "edges": []}
             continue
-        bypass_cache = _js_cache_bypassed(path)
+        bypass_cache = effective_suffix(path) in _JS_CACHE_BYPASS_SUFFIXES
         # XAML boundary anchors on `root` (the corpus), not the cache location.
         result = _safe_extract_with_xaml_root(extractor, path, root)
         # See _extract_single_file: don't cache an anomalous zero-node result (#1666),
         # but cache intentional declines/virtual manifests carrying `skipped` (#3910).
         if not bypass_cache and "error" not in result and (result.get("nodes") or result.get("skipped")):
-            save_cached(path, result, root, cache_root=cache_location, salt=_ast_cache_salt(path))
+            save_cached(path, result, root, cache_root=cache_location, salt=cache_salt(path))
         per_file[idx] = result
     if total_files >= _PROGRESS_INTERVAL:
         # Consistent denominator with the intermediate lines (#1693).
@@ -12064,18 +11949,6 @@ def extract(
     cache_location = (cache_root if cache_root is not None else Path(".")).resolve()
     total = len(paths)
 
-    # JS/TS extraction resolves module specifiers against the corpus (sibling
-    # extensions, tsconfig aliases, workspace roots), so its cache entries are
-    # keyed on a digest of that corpus as well as the file's own bytes. One
-    # digest per run, shared with the pool workers (see _ast_cache_salt). A run
-    # handed relative inputs keeps the old bypass (see _js_cache_bypassed).
-    global _JS_RESOLUTION_DIGEST
-    if any(effective_suffix(p) in _JS_CACHE_BYPASS_SUFFIXES for p in paths) and all(
-        p.is_absolute() for p in paths
-    ):
-        _JS_RESOLUTION_DIGEST = _js_resolution_digest(paths, root)
-    else:
-        _JS_RESOLUTION_DIGEST = None
     # Per-run memo of directory listings used to re-validate cached cross-file
     # targets: a watch/MCP process must re-read a directory that changed.
     clear_target_listing_cache()
@@ -12091,9 +11964,9 @@ def extract(
             per_file[i] = {"nodes": [], "edges": []}
             no_extractor += 1
             continue
-        bypass_cache = _js_cache_bypassed(path)
+        bypass_cache = effective_suffix(path) in _JS_CACHE_BYPASS_SUFFIXES
         if not bypass_cache:
-            cached = load_cached(path, root, cache_root=cache_location, salt=_ast_cache_salt(path))
+            cached = load_cached(path, root, cache_root=cache_location, salt=cache_salt(path))
             if cached is not None:
                 per_file[i] = cached
                 cache_hits += 1
