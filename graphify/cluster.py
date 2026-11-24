@@ -107,8 +107,8 @@ def _partition(G: nx.Graph, resolution: float = 1.0) -> dict[str, int]:
     """Run community detection. Returns {node_id: community_id}.
 
     Tries Leiden (graspologic_native directly, then graspologic) first — best
-    quality. Falls back to :func:`_louvain_vendored`, graphify's copy of
-    networkx's Louvain with the hot loop's bookkeeping deferred.
+    quality. Falls back to Louvain (built into networkx) if neither is
+    installed.
 
     resolution > 1.0 → more, smaller communities.
     resolution < 1.0 → fewer, larger communities.
@@ -167,209 +167,14 @@ def _partition(G: nx.Graph, resolution: float = 1.0) -> dict[str, int]:
     except ImportError:
         pass
 
-    # Fallback: graphify's vendored copy of networkx's Louvain. It is networkx
-    # 3.7's algorithm verbatim — same node order, same RNG, same arithmetic and
-    # comparisons — with two write-only structures moved out of the hot loop
-    # (see _louvain_vendored). `tests/test_louvain_exact.py` asserts it returns
-    # the same communities as nx.community.louvain_communities.
-    communities = _louvain_vendored(
-        stable, resolution=resolution, threshold=1e-4, max_level=10, seed=42
-    )
+    # Fallback: networkx louvain (available since networkx 2.7).
+    # Inspect kwargs to stay compatible across NetworkX versions — max_level
+    # was added in a later release and prevents hangs on large sparse graphs.
+    kwargs: dict = {"seed": 42, "threshold": 1e-4, "resolution": resolution}
+    if "max_level" in inspect.signature(nx.community.louvain_communities).parameters:
+        kwargs["max_level"] = 10
+    communities = nx.community.louvain_communities(stable, **kwargs)
     return {node: cid for cid, nodes in enumerate(communities) for node in nodes}
-
-
-def _louvain_vendored(
-    G: nx.Graph,
-    *,
-    resolution: float,
-    threshold: float = 1e-4,
-    max_level: int | None = 10,
-    seed: int = 42,
-) -> "list[set]":
-    """networkx 3.7's ``louvain_communities`` with the per-move bookkeeping deferred.
-
-    Verbatim from ``networkx/algorithms/community/louvain.py`` (3.7): the node
-    order, the ``random.Random(seed)`` shuffle, every floating-point expression
-    and every comparison are the same, so the partition is the same. Two changes,
-    both to state that is *write-only* inside ``_one_level``'s loop:
-
-    * ``nbrs[u]`` is a list of ``(neighbour, weight)`` pairs instead of a dict —
-      the same insertion order and the same accumulated sums, without building a
-      per-node dict;
-    * ``partition`` / ``inner_partition`` are rebuilt from ``node2com`` once at
-      the end of the level instead of being updated with set operations on every
-      move (a move used to cost two set updates plus a ``G.nodes[u]`` lookup).
-
-    ``partition`` is never read inside the loop (only written), and both lists
-    are filtered to non-empty communities in index order afterwards, so the
-    rebuild is membership- and order-identical.
-    """
-    import itertools
-    import random
-    from collections import defaultdict, deque
-
-    # networkx's @py_random_state("seed") turns the integer seed into one
-    # random.Random per top-level call and hands the same instance to every
-    # level; `one_level` shuffles with it.
-    rng = random.Random(seed)
-
-    def aggregate(G: nx.Graph, partition: list[set]) -> nx.Graph:
-        """networkx's ``_aggregate_graph``."""
-        H = G.__class__()
-        node2com: dict = {}
-        for i, part in enumerate(partition):
-            nodes: set = set()
-            for node in part:
-                node2com[node] = i
-                nodes.update(G.nodes[node].get("nodes", {node}))
-            H.add_node(i, nodes=nodes)
-        for node1, node2, wt in G.edges(data="weight"):
-            com1 = node2com[node1]
-            com2 = node2com[node2]
-            if H.has_edge(com1, com2):
-                H.add_edge(com1, com2, weight=wt + H._adj[com1][com2]["weight"])
-            else:
-                H.add_edge(com1, com2, weight=wt)
-        return H
-
-    def one_level(
-        G: nx.Graph, partition: list[set], m: float, is_directed: bool
-    ) -> tuple[list[set], list[set], bool]:
-        """networkx's ``_one_level``."""
-        node2com = {u: i for i, u in enumerate(G)}
-        n_com = len(node2com)
-        degrees: dict = {}
-        in_degrees: dict = {}
-        out_degrees: dict = {}
-        if is_directed:
-            gamma = resolution
-            in_degrees = dict(G.in_degree(weight="weight"))
-            out_degrees = dict(G.out_degree(weight="weight"))
-            Stot_in = list(in_degrees.values())
-            Stot_out = list(out_degrees.values())
-            nbrs: dict = {}
-            for u in G:
-                u_nbrs: dict = defaultdict(float)
-                for _, n, wt in G.out_edges(u, data="weight"):
-                    if u != n:
-                        u_nbrs[n] += wt
-                for n, _, wt in G.in_edges(u, data="weight"):
-                    if u != n:
-                        u_nbrs[n] += wt
-                nbrs[u] = list(u_nbrs.items())
-            Stot = []
-        else:
-            gamma = resolution / 2
-            degrees = dict(G.degree(weight="weight"))
-            Stot = list(degrees.values())
-            nbrs = {}
-            for u, adj in G.adj.items():
-                nbrs[u] = [(v, dd["weight"]) for v, dd in adj.items() if v != u]
-
-        rand_nodes = list(G)
-        rng.shuffle(rand_nodes)
-        nb_moves = 1
-        improvement = False
-        while nb_moves > 0:
-            nb_moves = 0
-            for u in rand_nodes:
-                u_com = node2com[u]
-                u_deg_by_com: dict = defaultdict(float)
-                for nbr, wt in nbrs[u]:
-                    u_deg_by_com[node2com[nbr]] += wt
-
-                if is_directed:
-                    in_degree = in_degrees[u]
-                    out_degree = out_degrees[u]
-                    Stot_in[u_com] -= in_degree
-                    Stot_out[u_com] -= out_degree
-                    x = out_degree * Stot_in[u_com] + in_degree * Stot_out[u_com]
-                else:
-                    degree = degrees[u]
-                    Stot[u_com] -= degree
-                    x = Stot[u_com] * degree
-                # Kept verbatim, including the plain item access: on a defaultdict
-                # a missing key is inserted as 0.0 here, which is part of the
-                # iteration order the gain loop below sees.
-                remove_cost = u_deg_by_com[u_com] * m - gamma * x
-
-                best_gain = remove_cost
-                best_com = u_com
-                for nbr_com, wt in u_deg_by_com.items():
-                    if is_directed:
-                        x = out_degree * Stot_in[nbr_com] + in_degree * Stot_out[nbr_com]
-                    else:
-                        x = Stot[nbr_com] * degree
-                    gain = wt * m - gamma * x
-                    if gain > best_gain:
-                        best_gain = gain
-                        best_com = nbr_com
-
-                if is_directed:
-                    Stot_in[best_com] += in_degree
-                    Stot_out[best_com] += out_degree
-                else:
-                    Stot[best_com] += degree
-
-                if best_com != u_com:
-                    improvement = True
-                    nb_moves += 1
-                    node2com[u] = best_com
-
-        # Rebuild both parallel lists once (they were write-only in the loop).
-        inner: list[set] = [set() for _ in range(n_com)]
-        outer: list[set] = [set() for _ in range(n_com)]
-        for u, com in node2com.items():
-            inner[com].add(u)
-            outer[com].update(G.nodes[u].get("nodes", {u}))
-        inner_partition = [s for s in inner if s]
-        new_partition = [s for s in outer if s]
-        return new_partition, inner_partition, improvement
-
-    def partitions():
-        """networkx's ``louvain_partitions``, verbatim."""
-        P = [{u} for u in G]
-        if nx.is_empty(G):
-            yield P
-            return
-
-        mod = nx.community.modularity(G, P, resolution=resolution, weight="weight")
-
-        is_directed = G.is_directed()
-        orig_G = G
-        H = nx.DiGraph() if is_directed else nx.Graph()
-        H.add_nodes_from(orig_G)
-
-        if orig_G.is_multigraph():
-            for u, v, wt in orig_G.edges(data="weight", default=1):
-                if H.has_edge(u, v):
-                    H[u][v]["weight"] += wt
-                else:
-                    H.add_edge(u, v, weight=wt)
-        else:
-            H.add_weighted_edges_from(orig_G.edges(data="weight", default=1))
-
-        m = orig_G.size(weight="weight")
-        P, inner_P, _ = one_level(H, P, m, is_directed)
-        improvement = True
-        while improvement:
-            # Copy so a consumer cannot mutate the state the next level reads
-            # (networkx gh-5901).
-            yield [C.copy() for C in P]
-            new_mod = nx.community.modularity(
-                H, inner_P, resolution=resolution, weight="weight"
-            )
-            if new_mod - mod <= threshold:
-                return
-            mod = new_mod
-            H = aggregate(H, inner_P)
-            P, inner_P, improvement = one_level(H, P, m, is_directed)
-
-    levels = partitions()
-    if max_level is not None:
-        levels = itertools.islice(levels, max_level)
-    final = deque(levels, maxlen=1)
-    return final.pop()
 
 
 _MAX_COMMUNITY_FRACTION = 0.25   # communities larger than 25% of graph get split
