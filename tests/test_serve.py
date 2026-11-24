@@ -555,6 +555,104 @@ def test_lazy_view_proxy_folds_every_pair_like_the_eager_view(tmp_path, monkeypa
             assert proxy.edge_datas(u, v) == edge_datas(view, u, v), (multi, u, v)
 
 
+def _reference_search_graph(G, undirected):
+    """`_path_search_graph` as it read before the packed index.
+
+    The sorted graph `_weakest_shortest_path` used to search: nodes sorted,
+    arcs sorted (with `_src`/`_tgt` direction and the implied reverse `contains`
+    hop), added to a plain `nx.Graph`/`nx.DiGraph`.
+    """
+    import networkx as nx
+
+    if undirected:
+        H = nx.Graph()
+        H.add_nodes_from(sorted(G.nodes))
+        H.add_edges_from(sorted((min(u, v), max(u, v)) for u, v in G.edges()))
+        return H
+    H = nx.DiGraph()
+    H.add_nodes_from(sorted(G.nodes))
+    H.add_edges_from(sorted(
+        (d.get("_src", u), d.get("_tgt", v)) for u, v, d in G.edges(data=True)
+    ))
+    H.add_edges_from(sorted(
+        (d.get("_tgt", v), d.get("_src", u))
+        for u, v, d in G.edges(data=True)
+        if d.get("relation") == "contains"
+    ))
+    return H
+
+
+def _tie_heavy_graph():
+    """A graph built for route ties: parallel arcs, contains hops, an import hub."""
+    import itertools
+
+    import networkx as nx
+
+    G = nx.MultiDiGraph()
+    G.add_node("hub")  # no source_file: a sourceless import stub (hub penalty)
+    side = 4
+    for r in range(side):
+        for c in range(side):
+            G.add_node(f"f{r}_{c}", label=f"f{r}_{c}", source_file=f"pkg/{r}_{c}.py")
+            G.add_node(f"s{r}_{c}", label=f"s{r}_{c}()", source_file=f"pkg/{r}_{c}.py")
+            G.add_edge(f"f{r}_{c}", f"s{r}_{c}", relation="contains")
+    rnd = __import__("random").Random(11)
+    for r in range(side):
+        for c in range(side):
+            for dr, dc in ((0, 1), (1, 0)):
+                rr, cc = r + dr, c + dc
+                if rr < side and cc < side:
+                    G.add_edge(f"s{r}_{c}", f"s{rr}_{cc}", relation="imports")
+                    if rnd.random() < 0.4:
+                        G.add_edge(f"s{r}_{c}", f"s{rr}_{cc}", relation="calls")
+                    if rnd.random() < 0.3:
+                        # persisted flipped, true direction kept in the markers
+                        G.add_edge(f"f{rr}_{cc}", f"s{r}_{c}", relation="refers",
+                                   _src=f"s{r}_{c}", _tgt=f"f{rr}_{cc}")
+            if rnd.random() < 0.5:
+                G.add_edge(f"s{r}_{c}", "hub", relation="imports")
+                G.add_edge("hub", f"s{r}_{(c + 1) % side}", relation="imports")
+    for a, b in itertools.combinations([f"f{i}_{i % side}" for i in range(side)], 2):
+        G.add_edge(b, a, relation="refers")
+    return G
+
+
+def test_path_index_is_the_sorted_graph_and_picks_the_same_route():
+    """The packed search index must be the sorted graph, edge for edge, and it
+    must pick the same route (and route count) as networkx over that graph.
+
+    `_path_search_graph` returns int adjacency now; a search over it has to see
+    the identical node order, arc order and per-node neighbour order, or a tie
+    between equal-length routes can break the other way.
+    """
+    import itertools
+
+    import networkx as nx
+
+    G = _tie_heavy_graph()
+    pairs = [(s, t) for s, t in itertools.permutations(list(G.nodes()), 2)][::2][:900]
+    for undirected in (False, True):
+        idx = serve._path_search_graph(G, undirected)
+        H = _reference_search_graph(G, undirected)
+        assert list(idx.nodes) == list(H.nodes)
+        assert list(idx.edges) == list(H.edges)
+        assert idx.is_directed() == H.is_directed()
+        for nid in H.nodes:
+            assert [idx.ids[i] for i in idx.neighbours(idx.pos[nid])] == list(H[nid]), nid
+        compared = 0
+        for s, t in pairs:
+            try:
+                want = _reference_weakest_shortest_path(H, G, s, t)
+            except nx.NetworkXNoPath:
+                with pytest.raises(nx.NetworkXNoPath):
+                    serve._weakest_shortest_path(idx, G, s, t)
+                continue
+            got = serve._weakest_shortest_path(idx, G, s, t)
+            assert got == want, (undirected, s, t, got, want)
+            compared += 1
+        assert compared > 200
+
+
 def test_weakest_path_matches_networkx_enumeration():
     """The distance cutoff must not change which path (or route count) is chosen.
 

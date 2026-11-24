@@ -233,6 +233,12 @@ def test_path_search_graph_is_persisted_and_reused(tmp_path, monkeypatch):
     assert list(second.nodes) == list(first.nodes)
     assert list(second.edges) == list(first.edges)
     assert second.is_directed()
+    # The persisted index must reproduce the built one's neighbour order too:
+    # the search reads positions, and a reordered adjacency of the same edge
+    # set would break a tie between equal-length routes.
+    for nid in first.nodes:
+        assert ([second.ids[i] for i in second.neighbours(second.pos[nid])]
+                == [first.ids[i] for i in first.neighbours(first.pos[nid])]), nid
 
 
 def test_serve_and_path_share_the_persisted_search_graph(tmp_path, monkeypatch):

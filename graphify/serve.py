@@ -3760,8 +3760,65 @@ def _query_uses_known_words(G: nx.Graph, terms: list[str]) -> bool:
     return True
 
 
-def _path_search_graph(G: nx.Graph, undirected: bool) -> nx.Graph:
-    """The sorted, materialized graph `_shortest_path_text` searches.
+class _PathIndex:
+    """The sorted shortest-path graph as integer adjacency, not a networkx copy.
+
+    `_path_search_graph` used to hand `nx.shortest_path_length` /
+    `nx.predecessor` a materialised, sorted `nx.DiGraph` (or `nx.Graph`): 70k
+    nodes and 556k+ arcs, every one an adjacency dict entry. Building it cost
+    ~1 s and unpickling the persisted copy cost another 0.25-0.4 s on the
+    benchmark graph, for a search that only ever walks neighbours.
+
+    This is the same graph as `ids` (sorted node order), `pos` (id -> position)
+    and one int32 neighbour buffer with an offset per node, so `neighbours(i)`
+    is the exact `H[ids[i]]` sequence -- same neighbours, same order -- without
+    the dict layer. It answers the three graph-shaped questions callers ask
+    (`.nodes`, `.edges`, `.is_directed`) so a stored index and a freshly built
+    one are interchangeable.
+    """
+
+    __slots__ = ("ids", "pos", "offs", "buf", "directed")
+
+    def __init__(self, ids, pos, offs, buf, directed: bool) -> None:
+        self.ids = ids
+        self.pos = pos
+        self.offs = offs
+        self.buf = buf
+        self.directed = directed
+
+    def is_directed(self) -> bool:
+        return self.directed
+
+    def is_multigraph(self) -> bool:
+        return False
+
+    def number_of_nodes(self) -> int:
+        return len(self.ids)
+
+    def has_node(self, nid) -> bool:
+        return nid in self.pos
+
+    @property
+    def nodes(self):
+        return self.ids
+
+    @property
+    def edges(self):
+        """The stored arcs, node-major in node order, each arc's tail first."""
+        ids, offs, buf = self.ids, self.offs, self.buf
+        for i in range(len(ids)):
+            for k in range(offs[i], offs[i + 1]):
+                j = buf[k]
+                if self.directed or i < j:
+                    yield (ids[i], ids[j])
+
+    def neighbours(self, pos: int):
+        """The neighbour positions of `ids[pos]`, in stored order."""
+        return memoryview(self.buf)[self.offs[pos]:self.offs[pos + 1]]
+
+
+def _path_search_graph(G: nx.Graph, undirected: bool) -> _PathIndex:
+    """The sorted graph `_weakest_shortest_path` searches, as a `_PathIndex`.
 
     Deterministic path (#2074): the hash-seeded undirected view picked an
     arbitrary route among equal-length paths, so the search runs on a graph
@@ -3771,37 +3828,43 @@ def _path_search_graph(G: nx.Graph, undirected: bool) -> nx.Graph:
 
     Built once per graph object and direction mode, and cached on `G.graph`
     like the trigram index: rebuilding it from every edge was nearly all of a
-    `shortest_path` call. Only `nx.shortest_path` reads it, and a hot reload
-    swaps in a fresh `G`, so a cached graph never outlives its source.
+    `shortest_path` call. Only the int search reads it, and a hot reload swaps
+    in a fresh `G`, so a cached index never outlives its source.
 
     When G came from a loader shape that kept every stored link (serve, path),
-    the sorted graph is also written beside graph.json by the snapshot sidecar
+    the index is also written beside graph.json by the snapshot sidecar
     (`GRAPHIFY_SNAPSHOT=1`), because it is a pure function of that file: 1.0 s
-    to build and 0.19 s to unpickle on the 556k-link benchmark graph.
+    to build and now ~30 ms to unpickle on the 556k-link benchmark graph.
     """
     cache = G.graph.setdefault("_path_search_graphs", {})
     cached = cache.get(undirected)
     if cached is not None:
         return cached
-    H = None
+    index = None
     snap_key = _path_search_snapshot_key(G)
     mode = "undirected" if undirected else "directed"
     if snap_key is not None:
         try:
             from graphify import snapshot as _snapshot
-            H = _snapshot.load_search_graph(snap_key, mode)
+            loaded = _snapshot.load_search_graph(snap_key, mode)
         except Exception:
-            H = None
-    if H is None:
-        H = _build_path_search_graph(G, undirected)
+            loaded = None
+        if loaded is not None:
+            ids, offs, buf, directed = loaded
+            if directed == (not undirected):
+                index = _PathIndex(ids, {nid: i for i, nid in enumerate(ids)},
+                                   offs, buf, directed)
+    if index is None:
+        index = _build_path_index(G, undirected)
         if snap_key is not None:
             try:
                 from graphify import snapshot as _snapshot
-                _snapshot.store_search_graph(snap_key, H, mode)
+                _snapshot.store_search_graph(snap_key, mode, index.ids, index.offs,
+                                             index.buf, index.directed)
             except Exception:
                 pass
-    cache[undirected] = H
-    return H
+    cache[undirected] = index
+    return index
 
 
 def _path_search_snapshot_key(G: nx.Graph) -> str | None:
@@ -3820,35 +3883,83 @@ def _path_search_snapshot_key(G: nx.Graph) -> str | None:
     return G.graph.get("_graph_path")
 
 
-def _build_path_search_graph(G: nx.Graph, undirected: bool) -> nx.Graph:
+def _flatten_index(ids, rows, directed: bool) -> _PathIndex:
+    """`_PathIndex` from per-node neighbour position lists."""
+    offs = array("i", [0])
+    buf = array("i")
+    for row in rows:
+        buf.extend(row)
+        offs.append(len(buf))
+    pos = {nid: i for i, nid in enumerate(ids)}
+    return _PathIndex(ids, pos, offs, buf, directed)
+
+
+def _build_path_index(G: nx.Graph, undirected: bool) -> _PathIndex:
+    """The sorted adjacency `_build_path_search_graph` used to materialise.
+
+    Same node order (`sorted(G.nodes)`), same arc sets, same per-node neighbour
+    order as adding the sorted edge lists to an `nx.Graph`/`nx.DiGraph`
+    (`test_path_index_matches_the_networkx_build` diffs every node's neighbour
+    list against it), so a search over this index picks the same path as one
+    over the graph it replaced.
+    """
+    ids = sorted(G.nodes)
+    pos = {nid: i for i, nid in enumerate(ids)}
+    rows: list[list[int]] = [[] for _ in ids]
     if undirected:
-        H = nx.Graph()
-        H.add_nodes_from(sorted(G.nodes))
-        H.add_edges_from(sorted((min(u, v), max(u, v)) for u, v in G.edges()))
-    else:
-        # Directed by default (#2487). True direction is NOT raw arc
-        # order: legacy canonicalized files persist a flipped arc with
-        # _src/_tgt markers (#2309), so build the digraph from _src/_tgt
-        # (falling back to the loaded arc) rather than to_directed().
-        H = nx.DiGraph()
-        H.add_nodes_from(sorted(G.nodes))
-        H.add_edges_from(sorted(
-            (d.get("_src", u), d.get("_tgt", v)) for u, v, d in G.edges(data=True)
-        ))
-        # A `contains` edge only runs file -> symbol; there is no stored
-        # edge back out to the containing file, so a route that reaches a
-        # symbol (via an `imports`/`calls`/`references` hop) can never
-        # continue on to the file that defines it, and a file-to-file
-        # dependency routed through a shared symbol finds no path at all
-        # even though both halves exist (#3878). Add the implied reverse hop
-        # for traversal only — the printed segment still recovers the real
-        # stored `contains` edge and its true direction from G below.
-        H.add_edges_from(sorted(
-            (d.get("_tgt", v), d.get("_src", u))
-            for u, v, d in G.edges(data=True)
-            if d.get("relation") == "contains"
-        ))
-    return H
+        previous = None
+        for u, v in sorted((min(u, v), max(u, v)) for u, v in G.edges()):
+            if (u, v) == previous:
+                continue
+            previous = (u, v)
+            iu, iv = pos[u], pos[v]
+            rows[iu].append(iv)
+            rows[iv].append(iu)
+        return _flatten_index(ids, rows, False)
+    # Directed by default (#2487). True direction is NOT raw arc
+    # order: legacy canonicalized files persist a flipped arc with
+    # _src/_tgt markers (#2309), so build the digraph from _src/_tgt
+    # (falling back to the loaded arc) rather than to_directed().
+    seen: set[tuple] = set()
+    for u, v in sorted(
+        (d.get("_src", u), d.get("_tgt", v)) for u, v, d in G.edges(data=True)
+    ):
+        if (u, v) in seen:
+            continue
+        seen.add((u, v))
+        rows[pos[u]].append(pos[v])
+    # A `contains` edge only runs file -> symbol; there is no stored
+    # back edge out to the containing file, so a route that reaches a
+    # symbol (via an `imports`/`calls`/`references` hop) can never
+    # continue on to the file that defines it, and a file-to-file
+    # dependency routed through a shared symbol finds no path at all
+    # even though both halves exist (#3878). Add the implied reverse hop
+    # for traversal only — the printed segment still recovers the real
+    # stored `contains` edge and its true direction from G below.
+    for u, v in sorted(
+        (d.get("_tgt", v), d.get("_src", u))
+        for u, v, d in G.edges(data=True)
+        if d.get("relation") == "contains"
+    ):
+        if (u, v) in seen:
+            continue
+        seen.add((u, v))
+        rows[pos[u]].append(pos[v])
+    return _flatten_index(ids, rows, True)
+
+
+def _path_index_from_graph(H: nx.Graph) -> _PathIndex:
+    """`_PathIndex` for a caller holding a graph instead of a persisted index.
+
+    Only `_weakest_shortest_path`'s `search_graph` argument goes through this
+    (tests, and any caller that passes its own graph); its `G[v]` sequence --
+    insertion order, which is what `nx.predecessor` walks -- is what the index
+    then holds.
+    """
+    ids = list(H.nodes)
+    pos = {nid: i for i, nid in enumerate(ids)}
+    rows = [[pos[nb] for nb in H[nid]] for nid in ids]
+    return _flatten_index(ids, rows, H.is_directed())
 
 
 def _path_weakest(hop_datas: list[list[dict]]):
@@ -3971,7 +4082,44 @@ def _paths_from_predecessors(sources, target, pred):
             path.pop()
 
 
-def _weakest_shortest_path(search_graph: nx.Graph, G: nx.Graph, src_nid: str, tgt_nid: str):
+def _predecessor_index(index: _PathIndex, source: int, target: "int | None" = None) -> "dict[int, list[int]]":
+    """`nx.predecessor(G, source, cutoff=<target's distance>)` over the packed
+    adjacency, predecessor for predecessor.
+
+    Same algorithm, same levels, same append order as networkx 3.7: the current
+    level is walked in discovery order, each node's neighbours in stored order,
+    and a node already seen at this level gets the predecessor appended (a node
+    from an earlier level is not). That order is what `_paths_from_predecessors`
+    enumerates and what breaks a tie between equal-confidence routes, so it has
+    to match exactly. `target` stops the walk as soon as the level that
+    discarded it has been fully walked: `pred[target]` is final at that point
+    (no later level can append to it), which is the same set of predecessors a
+    distance cutoff produced, without a separate distance search.
+    """
+    pred: dict[int, list[int]] = {source: []}
+    seen = {source: 0}
+    level = 0
+    nextlevel = [source]
+    neighbours = index.neighbours
+    while nextlevel:
+        level += 1
+        thislevel = nextlevel
+        nextlevel = []
+        for v in thislevel:
+            for w in neighbours(v):
+                if w not in seen:
+                    pred[w] = [v]
+                    seen[w] = level
+                    nextlevel.append(w)
+                elif seen[w] == level:
+                    pred[w].append(v)
+        if target is not None and target in seen:
+            break
+    return pred
+
+
+def _weakest_shortest_path(search_graph: "_PathIndex | nx.Graph", G: nx.Graph,
+                           src_nid: str, tgt_nid: str):
     """Among all shortest paths `src_nid` -> `tgt_nid`, the most conservative one.
 
     A path is only as sure as its weakest hop, so when several routes tie on
@@ -3986,19 +4134,26 @@ def _weakest_shortest_path(search_graph: nx.Graph, G: nx.Graph, src_nid: str, tg
     so callers keep their existing error handling. Returns `(path_nodes,
     n_routes, capped)`.
 
-    Only the layers up to the target's distance can lie on a shortest path, but
-    `nx.all_shortest_paths` BFSes the *whole* reachable graph to get there: on the
-    benchmark graph that is 63,485 nodes visited for a 7-hop route, where the
-    relevant layers hold 33,020. So the distance is measured first (a
-    bidirectional search, ~1 ms) and the predecessors are built with that cutoff,
-    which visits only those layers and produces the identical predecessor lists
-    (`test_weakest_path...` diffs the whole result against networkx).
+    The search runs on the packed index (`_path_search_graph`); a caller that
+    hands in its own graph gets an index built from that graph's own adjacency
+    order, so the search is the same code either way. `search_graph` must
+    contain every endpoint's path, not just the nodes: a `MultiDiGraph` passed
+    in is searched exactly as `nx.predecessor` would walk it.
     """
-    distance = nx.shortest_path_length(search_graph, src_nid, tgt_nid)
-    pred = nx.predecessor(search_graph, src_nid, cutoff=distance)
+    if not isinstance(search_graph, _PathIndex):
+        search_graph = _path_index_from_graph(search_graph)
+    index = search_graph
+    src_pos = index.pos.get(src_nid)
+    if src_pos is None:
+        raise nx.NodeNotFound(f"Source {src_nid} not in G")
+    tgt_pos = index.pos.get(tgt_nid)
+    if tgt_pos is None:
+        raise nx.NodeNotFound(f"Node {tgt_nid} not found in graph")
+    pred = _predecessor_index(index, src_pos, tgt_pos)
+    ids = index.ids
     paths: list[list[str]] = []
-    for p in _paths_from_predecessors({src_nid}, tgt_nid, pred):
-        paths.append(p)
+    for p in _paths_from_predecessors({src_pos}, tgt_pos, pred):
+        paths.append([ids[i] for i in p])
         if len(paths) > _MAX_SHORTEST_PATHS:
             break
     capped = len(paths) > _MAX_SHORTEST_PATHS

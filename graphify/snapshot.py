@@ -239,30 +239,48 @@ def load_search_graph(graph_path, mode: str):
     nodes and links in graph.json (see serve._path_search_graph), so it shares
     the same (mtime_ns, size, sha256) key as the structure sidecars: a rebuilt
     graph.json invalidates it exactly like the graph itself.
+
+    The payload is `(ids, offs, buf, directed)`: the sorted node ids and the
+    same adjacency as an int32 offset table plus one int32 neighbour buffer.
+    It used to be a pickled `networkx.DiGraph`, which cost 0.25-0.4 s of CPU to
+    unpickle on the 556k-link graph — 556k adjacency dict entries, each a fresh
+    object — for a search that only ever reads neighbour positions.
     """
     if not enabled():
         return None
     try:
         key = file_key(graph_path)
         blob = _read(search_path(graph_path, mode))
-        if not _valid(blob, key):
+        if not _valid(blob, key) or blob.get("v") != SEARCH_VERSION:
             return None
-        H = blob.get("H")
-        if H is None or H.is_directed() != (mode == "directed"):
+        ids, offs, buf = blob["ids"], blob["offs"], blob["buf"]
+        if len(offs) != len(ids) + 1:
             return None
-        return H
+        directed = bool(blob["directed"])
+        if directed != (mode == "directed"):
+            return None
+        return ids, offs, buf, directed
     except Exception:
         return None
 
 
-def store_search_graph(graph_path, H, mode: str) -> None:
+def store_search_graph(graph_path, mode: str, ids, offs, buf, directed: bool) -> None:
     if not enabled():
         return
     try:
         key = file_key(graph_path)
-        _atomic_pickle(search_path(graph_path, mode), {"key": key, "H": H})
+        _atomic_pickle(
+            search_path(graph_path, mode),
+            {"key": key, "v": SEARCH_VERSION, "ids": ids, "offs": offs,
+             "buf": buf, "directed": bool(directed)},
+        )
     except Exception:
         pass
+
+
+# Bump when the persisted search-index payload changes; the mode is in the
+# filename, so an entry for the other direction is never read.
+SEARCH_VERSION = 2
 
 
 # The persisted traversal state. Bump when the payload shape changes; the shape
