@@ -1489,9 +1489,6 @@ def save_cached(path: Path, result: dict, root: Path = Path("."), kind: str = "a
         raise
 
 
-_DERIVED_FACTS_DIR_MEMO: dict[tuple, Path] = {}
-
-
 def _derived_facts_dir(root: Path, cache_root: "Path | None", kind: str,
                        schema: int) -> Path:
     """Directory for a per-file derived-facts cache (e.g. Python raw facts).
@@ -1500,46 +1497,26 @@ def _derived_facts_dir(root: Path, cache_root: "Path | None", kind: str,
     ``_AST_CACHE_SCHEMA``: the payload shape is a property of the extractor
     code, so entries from another version/schema must never be reused. A bump
     simply orphans the old directory.
-
-    Memoized per run: the directory is asked for once per file (twice: load and
-    save), and re-creating it with ``mkdir`` for 20k files is pure syscall.
     """
-    key = (
-        os.fspath(root),
-        "" if cache_root is None else os.fspath(cache_root),
-        kind,
-        schema,
-        _EXTRACTOR_VERSION,
-        _AST_CACHE_SCHEMA,
-    )
-    got = _DERIVED_FACTS_DIR_MEMO.get(key)
-    if got is not None:
-        return got
     _out = Path(_GRAPHIFY_OUT)
     anchor = cache_root if cache_root is not None else root
     base = _out if _out.is_absolute() else Path(anchor).resolve() / _out
     d = base / "cache" / kind / f"v{_EXTRACTOR_VERSION}-s{schema}-a{_AST_CACHE_SCHEMA}"
     d.mkdir(parents=True, exist_ok=True)
-    _DERIVED_FACTS_DIR_MEMO[key] = d
     return d
 
 
 def load_derived_facts(path: Path, root: Path, cache_root: "Path | None",
-                       kind: str, schema: int, salt: str | None = None) -> "dict | None":
+                       kind: str, schema: int) -> "dict | None":
     """Load a file's cached derived facts, keyed by the same content hash the
     AST cache uses, so an entry is valid exactly when the file is unchanged.
 
     Returns None on any miss or error (the caller recomputes). The payload is
     plain, path-free JSON: no portability rewrite is needed on load, because
     a correctly-built derived payload must not embed this machine's layout.
-
-    ``salt`` namespaces the key for a payload that also depends on something
-    other than the file's bytes (the JS/TS fact cache folds in the corpus digest
-    its module resolution ran against), so entries from another corpus state are
-    a miss rather than a stale replay.
     """
     try:
-        h = _salted_key(file_hash(path, root, cache_root=cache_root), salt)
+        h = file_hash(path, root, cache_root=cache_root)
         entry = _derived_facts_dir(root, cache_root, kind, schema) / f"{h}.json"
         if entry.is_file():
             return json.loads(entry.read_text(encoding="utf-8"))
@@ -1549,18 +1526,16 @@ def load_derived_facts(path: Path, root: Path, cache_root: "Path | None",
 
 
 def save_derived_facts(path: Path, data: dict, root: Path,
-                       cache_root: "Path | None", kind: str, schema: int,
-                       salt: str | None = None) -> None:
+                       cache_root: "Path | None", kind: str, schema: int) -> None:
     """Persist a file's derived facts atomically. Best-effort: a failure only
     means the next run recomputes them.
 
     The key is the content hash (same as the AST cache), so no mtime/config
     input needs to enter the filename; a caller whose payload depends on more
-    than the file's bytes folds that into ``salt`` (see
-    :func:`load_derived_facts`) or ``schema``.
+    than the file's bytes must fold that into ``data``/``schema`` itself.
     """
     try:
-        h = _salted_key(file_hash(path, root, cache_root=cache_root), salt)
+        h = file_hash(path, root, cache_root=cache_root)
         target_dir = _derived_facts_dir(root, cache_root, kind, schema)
         entry = target_dir / f"{h}.json"
         fd, tmp_path = tempfile.mkstemp(dir=target_dir, prefix=f"{h}.", suffix=".tmp")

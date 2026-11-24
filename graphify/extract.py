@@ -191,7 +191,6 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
     _resolve_python_namespace_dir,
     _resolve_tsconfig_alias,
     _resolve_workspace_import,
-    set_js_facts_cache_context,
     _source_key,
     _strip_jsonc,
     _ts_collect_type_refs,
@@ -12077,9 +12076,6 @@ def extract(
         _JS_RESOLUTION_DIGEST = _js_resolution_digest(paths, root)
     else:
         _JS_RESOLUTION_DIGEST = None
-    # The JS/TS fact pass re-parses these files once extraction is done; its
-    # cache is keyed on the same corpus digest (see resolution._js_facts_one).
-    set_js_facts_cache_context(root, cache_location, _JS_RESOLUTION_DIGEST)
     # Per-run memo of directory listings used to re-validate cached cross-file
     # targets: a watch/MCP process must re-read a directory that changed.
     clear_target_listing_cache()
