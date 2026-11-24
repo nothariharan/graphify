@@ -2175,11 +2175,8 @@ def detect(root: Path, *, follow_symlinks: bool | None = None, google_workspace:
     _PATTERN_PARTS_CACHE.clear()
     # Same contract for the stat index's path identity, which detect() asks for
     # once per scanned file.
-    from graphify.cache import clear_resolved_key_memo, clear_target_listing_cache
+    from graphify.cache import clear_resolved_key_memo
     clear_resolved_key_memo()
-    # Cached cross-file targets are re-validated against directory listings; a
-    # rebuild (watch/MCP) must re-read a directory that changed since last time.
-    clear_target_listing_cache()
     # The project's extension->language declarations (#2961) shape
     # classification for this scan.
     activate_language_overrides(root)
