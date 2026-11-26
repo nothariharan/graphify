@@ -14,7 +14,7 @@ from graphify.extractors.base import (  # noqa: F401
 )
 from graphify.extractors.python_scope import _python_param_shadow_checker
 from graphify.ids import normalize_id
-from graphify.rcfile import effective_suffix, get_language_overrides
+from graphify.rcfile import effective_suffix, get_language_overrides, set_language_overrides
 import functools
 import hashlib
 import json
@@ -2803,6 +2803,128 @@ _JS_FACT_NODE_TYPES = frozenset({
 
 
 def _collect_js_symbol_resolution_facts(paths: list[Path], facts: _SymbolResolutionFacts) -> None:
+    """Collect JS/TS symbol-resolution facts into ``facts``, in ``paths`` order.
+
+    The per-file work is a re-read + re-parse + walk of every JS/TS file, and it
+    is the largest serial item in a cold Go+TS build (nothing else in the
+    pipeline re-parses these files in the main process). The facts for one file
+    depend only on that file and on the filesystem probes its module specifiers
+    make, so on a big corpus the files are fanned out to the same kind of
+    spawn pool the extractor itself uses, and the per-file results are merged
+    back in ``paths`` order — each fact list keeps the exact order the serial
+    pass produced.
+    """
+    js_paths = [
+        path for path in paths
+        if effective_suffix(path) in _JS_CACHE_BYPASS_SUFFIXES
+    ]
+    if not js_paths:
+        return
+
+    workers = _js_fact_workers(len(js_paths))
+    if workers > 1:
+        results = _js_facts_parallel(js_paths, workers)
+        if results is not None:
+            # The serial pass appends every file's class-member uses after all
+            # files' call uses; merge in that same order.
+            member_uses: list[_SymbolUseFact] = []
+            for per_file, per_file_members in results:
+                facts.declarations.extend(per_file.declarations)
+                facts.imports.extend(per_file.imports)
+                facts.aliases.extend(per_file.aliases)
+                facts.exports.extend(per_file.exports)
+                facts.star_exports.extend(per_file.star_exports)
+                facts.namespace_exports.extend(per_file.namespace_exports)
+                facts.uses.extend(per_file.uses)
+                facts.module_imports.extend(per_file.module_imports)
+                member_uses.extend(per_file_members)
+            facts.uses.extend(member_uses)
+            return
+
+    _collect_js_facts_into(js_paths, facts)
+
+
+# A pool start is ~0.4 s per worker on Windows (spawn + grammar import), so the
+# fan-out only pays for itself once there is enough file work to hide it. Below
+# this the serial walk of the same files wins; measure with
+# GRAPHIFY_JS_FACT_WORKERS=<n> to force a worker count on a smaller corpus.
+_JS_FACTS_PARALLEL_MIN_FILES = 2000
+
+
+def _js_fact_workers(n_files: int) -> int:
+    """Worker count for the JS/TS fact fan-out; 1 means "stay in this process"."""
+    raw = os.environ.get("GRAPHIFY_JS_FACT_WORKERS", "").strip()
+    if raw:
+        try:
+            forced = int(raw)
+        except ValueError:
+            forced = 0
+        if forced > 0:
+            return max(1, min(forced, n_files))
+    if n_files < _JS_FACTS_PARALLEL_MIN_FILES:
+        return 1
+    cpu = os.cpu_count() or 4
+    return max(1, min(cpu, n_files // 250))
+
+
+def _js_facts_worker_init(language_overrides: dict[str, str]) -> None:
+    """Pool initializer: a spawned worker starts with no language overrides, so
+    hand it the parent's, or a file that is JS/TS only through .graphifyrc is
+    skipped there and its facts are lost."""
+    set_language_overrides(language_overrides)
+
+
+def _js_facts_for_file_task(
+    path_str: str,
+) -> tuple[_SymbolResolutionFacts, list[_SymbolUseFact]]:
+    """Pool task: one file's facts and, separately, its class-member uses.
+    Module level so spawn can pickle it."""
+    facts = _SymbolResolutionFacts()
+    member_facts = _SymbolResolutionFacts()
+    _collect_js_facts_into([Path(path_str)], facts, member_facts)
+    return facts, member_facts.uses
+
+
+def _js_facts_parallel(
+    js_paths: list[Path], workers: int
+) -> list[tuple[_SymbolResolutionFacts, list[_SymbolUseFact]]] | None:
+    """Per-file facts via a spawn pool, in ``js_paths`` order; None if unavailable."""
+    import concurrent.futures
+
+    try:
+        from graphify.extract import _spawn_cannot_reimport_main
+
+        if _spawn_cannot_reimport_main():
+            return None
+    except Exception:
+        # Import not available (or raised): the serial pass is always correct.
+        pass
+    try:
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=workers,
+            initializer=_js_facts_worker_init,
+            initargs=(get_language_overrides(),),
+        ) as pool:
+            chunksize = max(1, len(js_paths) // (workers * 4))
+            return list(
+                pool.map(
+                    _js_facts_for_file_task,
+                    [str(p) for p in js_paths],
+                    chunksize=chunksize,
+                )
+            )
+    except Exception:
+        return None
+
+
+def _collect_js_facts_into(
+    paths: list[Path],
+    facts: _SymbolResolutionFacts,
+    member_facts: _SymbolResolutionFacts | None = None,
+) -> None:
+    """Collect JS/TS facts for ``paths``. Class-member uses go to ``member_facts``
+    when one is given (the pool merge appends them itself); otherwise they are
+    appended to ``facts.uses`` after every call use."""
     js_paths = [
         path for path in paths
         if effective_suffix(path) in _JS_CACHE_BYPASS_SUFFIXES
@@ -2813,7 +2935,9 @@ def _collect_js_symbol_resolution_facts(paths: list[Path], facts: _SymbolResolut
     # One parse per file, dropped before the next: holding every file's source and syntax tree
     # across the passes held the whole corpus (1.9 GB on Next.js). Class-member uses still follow
     # all call uses, so every fact list keeps its order.
-    member_facts = _SymbolResolutionFacts()
+    append_members = member_facts is None
+    if member_facts is None:
+        member_facts = _SymbolResolutionFacts()
     for path in js_paths:
         parsed = _parse_js_tree(path)
         if parsed is None:
@@ -3068,7 +3192,8 @@ def _collect_js_symbol_resolution_facts(paths: list[Path], facts: _SymbolResolut
                 continue
             class_nid = _make_id(stem, class_name)
             _ts_walk_class_members(node, source, path, class_nid, member_facts)
-    facts.uses.extend(member_facts.uses)
+    if append_members:
+        facts.uses.extend(member_facts.uses)
 
 def _parse_python_tree(path: Path):
     """Parse one Python file to ``(source, root_node)``, or ``None`` on any error.
