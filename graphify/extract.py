@@ -12321,7 +12321,6 @@ def extract(
         ambiguous_python_modules=ambiguous_python_modules,
         resolution_context_nodes=resolution_context_nodes,
         raw_calls=all_raw_calls,
-        cache_root=cache_location,
     )
 
     # Merge a header-declared class (and its methods) with its sibling-impl
@@ -12898,8 +12897,6 @@ def extract(
             cross_file_edges = _resolve_cross_file_imports(
                 py_results, py_paths, all_nodes, all_edges,
                 ambiguous_python_modules=ambiguous_python_modules,
-                root=root,
-                cache_root=cache_location,
             )
             all_edges.extend(cross_file_edges)
         except Exception as exc:

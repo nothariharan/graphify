@@ -3522,312 +3522,104 @@ def _python_call_identifier(node, source: bytes) -> str | None:
         return _read_text(function_node, source)
     return None
 
-# Schema version for the cached Python raw-facts payload. Bump when
-# _extract_python_raw_facts changes shape: entries live under a version+schema
-# directory, so a bump orphans the old ones rather than misreading them.
-_PY_RAW_FACTS_SCHEMA = 1
-
-
-def _python_xfile_import_module(node, source: bytes) -> "dict | None":
-    """The module reference of an ``import_from_statement`` as the cross-file
-    pass reads it: a relative form (``import_prefix`` dots + dotted tail) or an
-    absolute dotted name. Content-only, so it can be cached by file hash."""
-    for child in node.children:
-        if child.type == "relative_import":
-            prefix_text = ""
-            dotted_text = ""
-            for sub in child.children:
-                if sub.type == "import_prefix":
-                    prefix_text = _read_text(sub, source)
-                elif sub.type == "dotted_name":
-                    dotted_text = _read_text(sub, source)
-            return {"prefix": prefix_text, "dotted": dotted_text}
-        if child.type == "dotted_name":
-            return {"abs": _read_text(child, source)}
-    return None
-
-
-def _python_xfile_imported_names(node, source: bytes) -> list[tuple[str, str]]:
-    """``(imported, local)`` pairs for the cross-file pass, matching that pass's
-    own reader exactly: a plain ``dotted_name`` keeps its full text as the local
-    name, an ``aliased_import`` honours the alias."""
-    names: list[tuple[str, str]] = []
-    past_import = False
-    for child in node.children:
-        if child.type == "import":
-            past_import = True
-            continue
-        if not past_import:
-            continue
-        if child.type == "dotted_name":
-            name = _read_text(child, source)
-            names.append((name, name))
-        elif child.type == "aliased_import":
-            name_node = child.child_by_field_name("name")
-            alias_node = child.child_by_field_name("alias")
-            if name_node is None:
-                continue
-            name = _read_text(name_node, source)
-            names.append((name, _read_text(alias_node, source) if alias_node is not None else name))
-    return names
-
-
-def _python_callable_bodies(root_node, source: bytes) -> list[tuple[tuple[str, ...], object]]:
-    """``(name chain, body)`` for every top-level ``def`` and every method of a
-    top-level class, decorated or not.
-
-    Same set as :func:`_python_top_level_function_bodies`, but the chain is the
-    raw class/function NAMES rather than a path-derived id, so the result is a
-    pure function of the file's bytes and safe to cache by content hash. The
-    caller id is re-derived from the file path at apply time.
-    """
-    def definition(node):
-        if node.type == "decorated_definition":
-            return node.child_by_field_name("definition")
-        return node
-
-    bodies: list[tuple[tuple[str, ...], object]] = []
-    for top in root_node.children:
-        node = definition(top)
-        if node is None:
-            continue
-        name_node = node.child_by_field_name("name")
-        body = node.child_by_field_name("body")
-        if name_node is None or body is None:
-            continue
-        name = _read_text(name_node, source)
-        if node.type == "function_definition":
-            bodies.append(((name,), body))
-        elif node.type == "class_definition":
-            for member in body.children:
-                method = definition(member)
-                if method is None or method.type != "function_definition":
-                    continue
-                method_name = method.child_by_field_name("name")
-                method_body = method.child_by_field_name("body")
-                if method_name is not None and method_body is not None:
-                    bodies.append(
-                        ((name, _read_text(method_name, source)), method_body)
-                    )
-    return bodies
-
-
-def _extract_python_raw_facts(root_node, source: bytes) -> dict:
-    """The content-only Python resolution facts derivable from ONE file's AST.
-
-    No filesystem, no paths, no cwd: every value is a function of the file's
-    bytes, which is what lets the payload be cached by content hash. Everything
-    that depends on other files (module -> file resolution, namespace packages)
-    or on this file's location (caller ids) is deliberately left to the apply
-    functions below, which run fresh on every build.
-    """
-    imports: list[dict] = []
-    for node in _walk_python_tree(root_node):
-        if node.type != "import_from_statement":
-            continue
-        module = _python_import_from_module(node, source)
-        if module is None:
-            continue
-        level, module_name = module
-        imports.append({
-            "level": level,
-            "module": module_name,
-            "names": [[imp, loc] for imp, loc in _python_imported_names(node, source)],
-            "line": node.start_point[0] + 1,
-        })
-
-    uses: list[dict] = []
-    for chain, body in _python_callable_bodies(root_node, source):
-        for node in _walk_python_tree(body):
-            callee = _python_call_identifier(node, source)
-            if callee is None:
-                continue
-            uses.append({
-                "chain": list(chain),
-                "callee": callee,
-                "line": node.start_point[0] + 1,
-            })
-
-    # Cross-file import-resolution facts (consumed by _resolve_cross_file_imports):
-    # each from-import's module reference in that pass's parse shape plus its
-    # imported/local name pairs, and every identifier whose name a from-import
-    # binds locally, with the chain of enclosing class/function NAMES (outermost
-    # first) and the line. The pass attributes a use to the first enclosing
-    # symbol whose name resolves to a node, so the chain is kept and that choice
-    # is made fresh at apply time.
-    xfile_imports: list[dict] = []
-    wanted: set[str] = set()
-    for node in _walk_python_tree(root_node):
-        if node.type != "import_from_statement":
-            continue
-        module = _python_xfile_import_module(node, source)
-        if module is None:
-            continue
-        names = [[imp, loc] for imp, loc in _python_xfile_imported_names(node, source)]
-        xfile_imports.append({"module": module, "names": names})
-        for _imp, loc in names:
-            if loc:
-                wanted.add(loc)
-
-    xfile_refs: list[list] = []
-
-    def _walk_refs(node, chain: list[str]) -> None:
-        if node.type == "import_from_statement":
-            return  # the import itself is not a use; it is in xfile_imports
-        cur = chain
-        if node.type in ("class_definition", "function_definition"):
-            name_node = node.child_by_field_name("name")
-            if name_node is not None:
-                cur = chain + [_read_text(name_node, source)]
-        if node.type == "identifier" and cur:
-            name = _read_text(node, source)
-            if name in wanted:
-                xfile_refs.append([name, list(cur), node.start_point[0] + 1])
-        for child in node.children:
-            _walk_refs(child, cur)
-
-    if wanted:
-        _walk_refs(root_node, [])
-
-    return {
-        "imports": imports,
-        "uses": uses,
-        "xfile_imports": xfile_imports,
-        "xfile_refs": xfile_refs,
-    }
-
-
-def _python_raw_facts_for(
-    path: Path, cache_root: "Path | None", root: Path
-) -> "dict | None":
-    """One file's content-only raw facts, from the content-hash cache when
-    available, else by parsing and populating it.
-
-    Shared by the symbol-resolution facts pass and the cross-file import pass,
-    so a file is parsed at most once across them and not at all on a warm run.
-    Without ``cache_root`` every call parses, matching the pre-cache behaviour.
-    """
-    from graphify.cache import load_derived_facts, save_derived_facts
-
-    if cache_root is not None:
-        cached = load_derived_facts(path, root, cache_root, "pyfacts", _PY_RAW_FACTS_SCHEMA)
-        if cached is not None:
-            return cached
-    parsed = _parse_python_tree(path)
-    if parsed is None:
-        return None
-    source, root_node = parsed
-    raw = _extract_python_raw_facts(root_node, source)
-    if cache_root is not None:
-        save_derived_facts(path, raw, root, cache_root, "pyfacts", _PY_RAW_FACTS_SCHEMA)
-    return raw
-
-
-def _apply_python_raw_imports(
-    raw: dict,
-    path: Path,
-    root: Path,
-    facts: _SymbolResolutionFacts,
-    ambiguous_python_modules: set[str] | None = None,
-) -> None:
-    """Resolve one file's raw import facts to target files (filesystem, fresh)."""
-    ambiguous_python_modules = ambiguous_python_modules or set()
-    for imp in raw.get("imports", []):
-        level = imp["level"]
-        module_name = imp["module"]
-        if level == 0 and _make_id(module_name) in ambiguous_python_modules:
-            continue
-        line = imp["line"]
-        target_path = _resolve_python_module_path(module_name, path, root, level)
-        if target_path is not None:
-            # #1146: `from pkg import submod` — if the target is a package
-            # (__init__.py) and an imported name matches a submodule file on
-            # disk, emit a file-level import edge to that submodule rather than
-            # only to the package.
-            pkg_dir = (
-                target_path.parent
-                if target_path.stem == "__init__" and effective_suffix(target_path) == ".py"
-                else None
-            )
-        else:
-            # A PEP 420 namespace package: the module names a directory with no
-            # __init__.py, so there is no module file to resolve to, but the
-            # names it imports can still be submodule files on disk.
-            pkg_dir = _resolve_python_namespace_dir(module_name, path, root, level)
-            if pkg_dir is None:
-                continue
-        for imported_name, local_name in imp["names"]:
-            if pkg_dir is not None:
-                sub_py = pkg_dir / f"{imported_name}.py"
-                sub_pkg = pkg_dir / imported_name / "__init__.py"
-                submodule = sub_py if sub_py.is_file() else (sub_pkg if sub_pkg.is_file() else None)
-                if submodule is None:
-                    submodule = _probe_declared_python_module_candidate(pkg_dir / imported_name)
-                if submodule is not None:
-                    imported_module = (
-                        f"{module_name}.{imported_name}" if module_name else imported_name
-                    )
-                    if level == 0 and _make_id(imported_module) in ambiguous_python_modules:
-                        continue
-                    facts.module_imports.append((path, submodule, line, local_name))
-                    continue
-            if target_path is None:
-                continue  # a namespace package owns no symbols of its own to bind
-            facts.imports.append(
-                _SymbolImportFact(path, local_name, target_path, imported_name, line)
-            )
-            if path.stem == "__init__":
-                facts.exports.append(
-                    _SymbolExportFact(
-                        path,
-                        local_name,
-                        line,
-                        target_path=target_path,
-                        target_name=imported_name,
-                    )
-                )
-
-
-def _apply_python_raw_uses(raw: dict, path: Path, facts: _SymbolResolutionFacts) -> None:
-    """Re-derive each caller id from ``path`` and record its call uses."""
-    stem = _file_stem(path)
-    for use in raw.get("uses", []):
-        source_id = _make_id(stem, *use["chain"])
-        facts.uses.append(
-            _SymbolUseFact(
-                path, source_id, use["callee"], "calls", "call", use["line"]
-            )
-        )
-
-
 def _collect_python_symbol_resolution_facts(
     paths: list[Path],
     root: Path,
     facts: _SymbolResolutionFacts,
     ambiguous_python_modules: set[str] | None = None,
-    cache_root: "Path | None" = None,
 ) -> None:
     ambiguous_python_modules = ambiguous_python_modules or set()
     py_paths = [path for path in paths if effective_suffix(path) == ".py"]
     if not py_paths:
         return
 
-    raw_by_path: dict[Path, dict] = {}
+    # One parse per file, dropped before the next (the same reason as the JS facts above).
     for path in py_paths:
-        raw = _python_raw_facts_for(path, cache_root, root)
-        if raw is not None:
-            raw_by_path[path] = raw
-
-    # Imports then uses per file, exactly the original single-pass order: the
-    # fact buckets are independent, but keeping the interleaving means the
-    # accumulated lists are identical to the pre-cache implementation.
-    for path in py_paths:
-        raw = raw_by_path.get(path)
-        if raw is None:
+        parsed = _parse_python_tree(path)
+        if parsed is None:
             continue
-        _apply_python_raw_imports(raw, path, root, facts, ambiguous_python_modules)
-        _apply_python_raw_uses(raw, path, facts)
+        source, root_node = parsed
 
+        for node in _walk_python_tree(root_node):
+            if node.type != "import_from_statement":
+                continue
+            module = _python_import_from_module(node, source)
+            if module is None:
+                continue
+            level, module_name = module
+            if level == 0 and _make_id(module_name) in ambiguous_python_modules:
+                continue
+            target_path = _resolve_python_module_path(module_name, path, root, level)
+            if target_path is not None:
+                # #1146: `from pkg import submod` — if the target is a package
+                # (__init__.py) and an imported name matches a submodule file on
+                # disk, emit a file-level import edge to that submodule rather
+                # than only to the package.
+                pkg_dir = (
+                    target_path.parent
+                    if target_path.stem == "__init__" and effective_suffix(target_path) == ".py"
+                    else None
+                )
+            else:
+                # A PEP 420 namespace package: the module names a directory with
+                # no __init__.py, so there is no module file to resolve to, but
+                # the names it imports can still be submodule files on disk.
+                # Without this branch `from . import brain` in such a package
+                # emitted nothing, and `brain.think()` never became an edge.
+                pkg_dir = _resolve_python_namespace_dir(module_name, path, root, level)
+                if pkg_dir is None:
+                    continue
+            for imported_name, local_name in _python_imported_names(node, source):
+                line = node.start_point[0] + 1
+                if pkg_dir is not None:
+                    sub_py = pkg_dir / f"{imported_name}.py"
+                    sub_pkg = pkg_dir / imported_name / "__init__.py"
+                    submodule = sub_py if sub_py.is_file() else (sub_pkg if sub_pkg.is_file() else None)
+                    if submodule is None:
+                        submodule = _probe_declared_python_module_candidate(pkg_dir / imported_name)
+                    if submodule is not None:
+                        imported_module = (
+                            f"{module_name}.{imported_name}"
+                            if module_name else imported_name
+                        )
+                        if (
+                            level == 0
+                            and _make_id(imported_module) in ambiguous_python_modules
+                        ):
+                            continue
+                        facts.module_imports.append((path, submodule, line, local_name))
+                        continue
+                if target_path is None:
+                    continue  # a namespace package owns no symbols of its own to bind
+                facts.imports.append(
+                    _SymbolImportFact(path, local_name, target_path, imported_name, line)
+                )
+                if path.stem == "__init__":
+                    facts.exports.append(
+                        _SymbolExportFact(
+                            path,
+                            local_name,
+                            line,
+                            target_path=target_path,
+                            target_name=imported_name,
+                        )
+                    )
+
+        for source_id, body in _python_top_level_function_bodies(path, root_node, source):
+            for node in _walk_python_tree(body):
+                imported_name = _python_call_identifier(node, source)
+                if imported_name is None:
+                    continue
+                facts.uses.append(
+                    _SymbolUseFact(
+                        path,
+                        source_id,
+                        imported_name,
+                        "calls",
+                        "call",
+                        node.start_point[0] + 1,
+                    )
+                )
 
 def _augment_symbol_resolution_edges(
     paths: list[Path],
@@ -3837,14 +3629,12 @@ def _augment_symbol_resolution_edges(
     ambiguous_python_modules: set[str] | None = None,
     resolution_context_nodes: list[dict] | None = None,
     raw_calls: list[dict] | None = None,
-    cache_root: "Path | None" = None,
 ) -> None:
     facts = _SymbolResolutionFacts()
     _collect_js_symbol_resolution_facts(paths, facts)
     _collect_python_symbol_resolution_facts(
         paths, root, facts,
         ambiguous_python_modules=ambiguous_python_modules,
-        cache_root=cache_root,
     )
     if resolution_context_nodes:
         _apply_symbol_resolution_facts(
@@ -3857,108 +3647,12 @@ def _augment_symbol_resolution_edges(
     else:
         _apply_symbol_resolution_facts(paths, nodes, edges, root, facts)
 
-def _python_xfile_resolution_for(
-    raw: dict,
-    path: Path,
-    stem_to_entities: dict[str, dict[str, str]],
-    bare_to_qualified: dict[str, str],
-    ambiguous_python_modules: set[str],
-    own_stems: set[str],
-    name_to_nid: dict[str, str],
-) -> tuple[dict[str, str], dict[str, dict[str, int]]]:
-    """Resolve one file's cached raw facts against the current graph indexes.
-
-    The cache holds only content: module references as written and identifier
-    chains. Everything that depends on other files (which module file exists,
-    which node ids this build minted) is applied here, so a cached entry can
-    never carry a stale target from an earlier corpus state.
-    """
-    import_targets: dict[str, str] = {}
-    ref_sources: dict[str, dict[str, int]] = {}
-
-    for imp in raw.get("xfile_imports", []):
-        module = imp.get("module")
-        if not module:
-            continue
-        target_fq: str | None = None
-        absolute_module: str | None = None
-        if "abs" in module:
-            dotted_name = module["abs"]
-            absolute_module = dotted_name
-            if _make_id(dotted_name) in ambiguous_python_modules:
-                continue
-            dotted_as_path = "/".join(dotted_name.split("."))
-            if dotted_as_path in stem_to_entities:
-                target_fq = dotted_as_path
-            else:
-                suffix_matches = [
-                    fq for fq in stem_to_entities
-                    if fq.endswith(f"/{dotted_as_path}") or fq.endswith(f"\\{dotted_as_path}")
-                ]
-                if len(suffix_matches) == 1:
-                    target_fq = suffix_matches[0]
-                else:
-                    bare = dotted_name.split(".")[-1]
-                    target_fq = bare_to_qualified.get(bare)
-        else:
-            prefix_text = module.get("prefix", "")
-            dotted_text = module.get("dotted", "")
-            dots = prefix_text.count(".") if prefix_text else 1
-            cur_dir = path.parent
-            for _ in range(dots - 1):
-                cur_dir = cur_dir.parent
-            if dotted_text:
-                candidate = cur_dir.joinpath(*dotted_text.split(".")).with_suffix(".py")
-            else:
-                candidate = cur_dir / "__init__.py"
-            target_fq = _file_stem(candidate)
-
-        if not target_fq or target_fq not in stem_to_entities:
-            continue
-        if target_fq in own_stems:
-            # A module cannot import its own names (see the pre-cache note).
-            continue
-
-        entities = stem_to_entities[target_fq]
-        for imported_name, local_name in imp.get("names", []):
-            if (
-                absolute_module is not None
-                and _make_id(f"{absolute_module}.{imported_name}") in ambiguous_python_modules
-            ):
-                continue
-            tgt_nid = entities.get(imported_name)
-            if tgt_nid:
-                import_targets[local_name] = tgt_nid
-
-    # referenced name -> {source symbol nid: first reference line}. Each cached
-    # ref carries the chain of enclosing class/function names (outermost first);
-    # attribute the use to the FIRST one whose name maps to a node id in THIS
-    # file. A class is a unit (a reference inside one of its methods counts for
-    # the class) and a module-level function is its own source — exactly the
-    # original module-scope walk, resolved here so the choice cannot be baked
-    # into the path-free cache.
-    for ref_name, chain, line in raw.get("xfile_refs", []):
-        containing_nid: str | None = None
-        for enclosing in chain:
-            mapped = name_to_nid.get(enclosing)
-            if mapped is not None:
-                containing_nid = mapped
-                break
-        if containing_nid is None:
-            continue
-        ref_sources.setdefault(ref_name, {}).setdefault(containing_nid, line)
-
-    return import_targets, ref_sources
-
-
 def _resolve_cross_file_imports(
     per_file: list[dict],
     paths: list[Path],
     all_nodes: list[dict] | None = None,
     all_edges: list[dict] | None = None,
     ambiguous_python_modules: set[str] | None = None,
-    root: Path | None = None,
-    cache_root: "Path | None" = None,
 ) -> list[dict]:
     """
     Two-pass import resolution: turn file-level imports into class-level edges.
@@ -4052,24 +3746,133 @@ def _resolve_cross_file_imports(
         if not name_to_nid:
             continue
 
-        # A warm run resolves these imports straight from the content-hash cache
-        # the facts pass already populated — no re-read, no re-parse (#perf).
-        # Every module->file probe and every index lookup below runs fresh, so a
-        # file added or removed elsewhere can never be served a stale target.
-        raw = _python_raw_facts_for(path, cache_root, root) if root is not None else None
-        if raw is None:
-            # No anchor root (direct library caller) or an unreadable file:
-            # parse here exactly as the pre-cache implementation did.
-            parsed = _parse_python_tree(path)
-            if parsed is None:
-                continue
-            source, root_node = parsed
-            raw = _extract_python_raw_facts(root_node, source)
+        # Parse imports from this file. The tree is dropped before the next file.
+        parsed = _parse_python_tree(path)
+        if parsed is None:
+            continue
+        source, root_node = parsed
 
-        import_targets, ref_sources = _python_xfile_resolution_for(
-            raw, path, stem_to_entities, bare_to_qualified,
-            ambiguous_python_modules, own_stems, name_to_nid,
-        )
+        # local_name -> target node id (local_name honours `import X as Y`, so a
+        # reference to the alias in the body still attributes correctly).
+        import_targets: dict[str, str] = {}
+        # referenced name -> {source symbol nid: first reference line}
+        ref_sources: dict[str, dict[str, int]] = {}
+
+        def _text(n) -> str:
+            return source[n.start_byte:n.end_byte].decode("utf-8", errors="replace")
+
+        def resolve_import(node) -> None:
+            # Find the module name - handles both absolute and relative imports.
+            # Relative: `from .models import X` → relative_import → dotted_name
+            # Absolute: `from models import X`  → module_name field
+            # target_fq is the directory-qualified stem used as the key in
+            # stem_to_entities. Relative imports are resolved exactly via the
+            # importing file's directory; absolute imports fall back to the
+            # bare-stem secondary index (first-writer-wins when names collide).
+            target_fq: str | None = None
+            absolute_module: str | None = None
+            for child in node.children:
+                if child.type == "relative_import":
+                    prefix_text = ""
+                    dotted_text = ""
+                    for sub in child.children:
+                        if sub.type == "import_prefix":
+                            prefix_text = _text(sub)
+                        elif sub.type == "dotted_name":
+                            dotted_text = _text(sub)
+                    dots = prefix_text.count(".") if prefix_text else 1
+                    cur_dir = path.parent
+                    for _ in range(dots - 1):
+                        cur_dir = cur_dir.parent
+                    if dotted_text:
+                        candidate = cur_dir.joinpath(*dotted_text.split(".")).with_suffix(".py")
+                    else:
+                        candidate = cur_dir / "__init__.py"
+                    target_fq = _file_stem(candidate)
+                    break
+                if child.type == "dotted_name" and target_fq is None:
+                    dotted_name = _text(child)
+                    absolute_module = dotted_name
+                    if _make_id(dotted_name) in ambiguous_python_modules:
+                        return
+                    dotted_as_path = "/".join(dotted_name.split("."))
+                    if dotted_as_path in stem_to_entities:
+                        target_fq = dotted_as_path
+                    else:
+                        suffix_matches = [
+                            fq for fq in stem_to_entities
+                            if fq.endswith(f"/{dotted_as_path}") or fq.endswith(f"\\{dotted_as_path}")
+                        ]
+                        if len(suffix_matches) == 1:
+                            target_fq = suffix_matches[0]
+                        else:
+                            bare = dotted_name.split(".")[-1]
+                            target_fq = bare_to_qualified.get(bare)
+
+            if not target_fq or target_fq not in stem_to_entities:
+                return
+            if target_fq in own_stems:
+                # A module cannot import its own names. Only the bare-stem fallback
+                # lands here: `from werkzeug.wrappers import Request` inside a local
+                # `wrappers.py` matched that very file, so `class Request(RequestBase)`
+                # was rewired to inherit from itself.
+                return
+
+            # Imported names come AFTER the 'import' keyword token. For
+            # `import X as Y` the target is found via X but the body uses Y.
+            past_import_kw = False
+            for child in node.children:
+                if child.type == "import":
+                    past_import_kw = True
+                    continue
+                if not past_import_kw:
+                    continue
+                imported_name: str | None = None
+                local_name: str | None = None
+                if child.type == "dotted_name":
+                    imported_name = local_name = _text(child)
+                elif child.type == "aliased_import":
+                    name_node = child.child_by_field_name("name")
+                    alias_node = child.child_by_field_name("alias")
+                    if name_node is not None:
+                        imported_name = _text(name_node)
+                        local_name = _text(alias_node) if alias_node is not None else imported_name
+                if not imported_name or not local_name:
+                    continue
+                if (
+                    absolute_module is not None
+                    and _make_id(f"{absolute_module}.{imported_name}")
+                    in ambiguous_python_modules
+                ):
+                    continue
+                tgt_nid = stem_to_entities[target_fq].get(imported_name)
+                if tgt_nid:
+                    import_targets[local_name] = tgt_nid
+
+        def visit(node, current_nid: str | None) -> None:
+            # Identifiers inside an import statement are the import itself, not a
+            # real use — resolve the import here and don't descend into it.
+            if node.type == "import_from_statement":
+                resolve_import(node)
+                return
+            # Attribute references to the top-level symbol that contains them: a
+            # class is a unit (a reference inside one of its methods counts for
+            # the class, matching the documented DigestAuth->Response edge), and
+            # a module-level function is its own source. Only set at module scope
+            # (current_nid is None) so nested defs never override the container.
+            if current_nid is None and node.type in ("class_definition", "function_definition"):
+                name_node = node.child_by_field_name("name")
+                if name_node is not None:
+                    mapped = name_to_nid.get(_text(name_node))
+                    if mapped is not None:
+                        current_nid = mapped
+            if node.type == "identifier" and current_nid is not None:
+                slot = ref_sources.setdefault(_text(node), {})
+                slot.setdefault(current_nid, node.start_point[0] + 1)
+            for child in node.children:
+                visit(child, current_nid)
+
+        visit(root_node, None)
 
         for name, tgt_nid in import_targets.items():
             for src_nid, line in ref_sources.get(name, {}).items():
