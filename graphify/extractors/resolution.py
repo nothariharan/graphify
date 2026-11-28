@@ -1113,27 +1113,12 @@ def _svelte_mask_non_script(src: str) -> tuple[str, str | None]:
     return "".join(chars), lang
 
 
-@functools.lru_cache(maxsize=65536)
-def _is_absolute_path_str(path_str: str) -> bool:
-    """``Path(path_str).is_absolute()`` memoized.
-
-    ``_memo_cwd`` ran this on 418k calls in a build of graphify's own source,
-    over a few thousand distinct source paths. Host path rules are fixed for
-    the process, so the answer is a pure function of the string.
-    """
-    return Path(path_str).is_absolute()
-
-
-def _memo_cwd(path_str: str) -> str:
-    """The cwd part of a path-memo key: empty for an absolute path (#perf).
-
-    An absolute path resolves the same from any working directory, so only a
-    relative one keys on the cwd. That saves an ``os.getcwd()`` syscall on
-    every memo hit. Host rules are the right ones here: a driveless ``\\x``
-    on Windows depends on the current drive, and ``Path.is_absolute()``
-    keeps it keyed on the cwd.
-    """
-    return "" if _is_absolute_path_str(path_str) else os.getcwd()
+from graphify.paths import (  # noqa: E402,F401  (re-exported; one memo for every phase)
+    _cached_realpath,
+    _is_absolute_path_str,
+    _memo_cwd,
+    resolve_cached as _resolve_cached,
+)
 
 
 @functools.lru_cache(maxsize=65536)
@@ -1152,7 +1137,7 @@ def _cached_source_key(source_file: str, root_str: str, _cwd: str) -> str:
     """
     source_path = Path(source_file)
     try:
-        return str(source_path.resolve().relative_to(root_str))
+        return str(_resolve_cached(source_path).relative_to(root_str))
     except Exception:
         return str(source_path)
 
@@ -1343,28 +1328,6 @@ def _is_type_like_definition(node: dict) -> bool:
     if "." in label and not str(node.get("source_file", "")).lower().endswith(".sql"):
         return False
     return node.get("file_type") == "code"
-
-@functools.lru_cache(maxsize=65536)
-def _cached_realpath(path_str: str, _cwd: str) -> Path:
-    return Path(path_str).resolve()
-
-
-def _resolve_cached(path: "Path | str") -> Path:
-    """``Path.resolve()`` with a per-path memo, cwd-keyed when relative (#perf).
-
-    The symbol-resolution passes resolve the same few hundred corpus paths
-    once per FACT — per import, per export, per use, per node — which on
-    Windows walks ``nt._getfinalpathname`` every time: 44k resolve calls and
-    ~15s of a sequential 364-file extract after the source-key memo alone.
-    Results are stable within a run (files do not move mid-extract); the cwd
-    is part of the key so a relative path resolved after a chdir misses the
-    cache instead of replaying a stale answer. Raises exactly like
-    ``Path.resolve()`` — callers keep their own try/except — and an
-    exception is never cached.
-    """
-    path_str = str(path)
-    return _cached_realpath(path_str, _memo_cwd(path_str))
-
 
 def _js_source_path(source_file: str, root: Path) -> Path | None:
     if not source_file:
@@ -4259,9 +4222,9 @@ def _cpp_source_key(source_file: str | Path, root: Path) -> str:
     if not source_file:
         return ""
     try:
-        path = (root / source_file).resolve()
+        path = _resolve_cached(root / source_file)
         try:
-            return os.path.relpath(path, root.resolve()).replace("\\", "/")
+            return os.path.relpath(path, _resolve_cached(root)).replace("\\", "/")
         except ValueError:
             # No relative path to a root on another Windows drive; the absolute
             # path is still a distinct identity for the file.
