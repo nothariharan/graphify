@@ -1,0 +1,236 @@
+"""Tests for the terse graph projections (def/callers/callees/outline/importers/tests)."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from graphify import terse
+
+
+def _node(nid, label, path="", line="", **extra):
+    node = {"id": nid, "label": label, "source_file": path, "file_type": "code"}
+    if line:
+        node["source_location"] = f"L{line}"
+    node.update(extra)
+    return node
+
+
+def _link(source, target, relation, path="", line="", **extra):
+    link = {"source": source, "target": target, "relation": relation}
+    if path:
+        link["source_file"] = path
+    if line:
+        link["source_location"] = f"L{line}"
+    link.update(extra)
+    return link
+
+
+@pytest.fixture
+def graph():
+    nodes = [
+        _node("f_models", "models.py", "pkg/models.py", 1),
+        _node("f_adapters", "adapters.py", "pkg/adapters.py", 1),
+        _node("f_init", "__init__.py", "pkg/__init__.py", 1),
+        _node("f_api", "api.py", "pkg/api.py", 1),
+        _node("f_tests", "test_models.py", "tests/test_models.py", 1),
+        _node("f_other_models", "models.py", "pkg2/models.py", 1),
+        _node(
+            "cls_session", "Session", "pkg/models.py", 10,
+            _callable=True, _callable_class=True, community=1,
+        ),
+        _node("m_mount", ".mount()", "pkg/models.py", 12, _callable=True),
+        _node("fn_merge", "merge_setting()", "pkg/models.py", 30, _callable=True),
+        _node("fn_prepare", "prepare_request()", "pkg/models.py", 40, _callable=True),
+        _node(
+            "cls_adapter", "HTTPAdapter", "pkg/adapters.py", 5,
+            _callable=True, _callable_class=True,
+        ),
+        _node("m_send", ".send()", "pkg/adapters.py", 7, _callable=True),
+        _node("fn_consumer", "consume()", "pkg/api.py", 18, _callable=True),
+        _node("fn_other", "other()", "pkg/api.py", 25, _callable=True),
+        _node("t_mount", "test_mount()", "tests/test_models.py", 3, _callable=True),
+        _node("t_prepare", "test_prepare_request()", "tests/test_models.py", 12, _callable=True),
+        _node("fn_session", "session()", "pkg/utils.py", 9, _callable=True),
+        _node(
+            "r_doc", "Constructs and sends a Request.", "pkg/models.py", 10,
+            file_type="rationale",
+        ),
+    ]
+    nodes.extend(
+        _node(f"fn_thing_{i}", f"thing_{i}()", "pkg/things.py", 100 + i, _callable=True)
+        for i in range(10)
+    )
+    links = [
+        _link("cls_session", "m_mount", "method", "pkg/models.py", 12),
+        _link("cls_adapter", "m_send", "method", "pkg/adapters.py", 7),
+        _link("m_mount", "fn_prepare", "calls", "pkg/models.py", 14),
+        _link("fn_merge", "fn_prepare", "calls", "pkg/models.py", 33),
+        _link("fn_consumer", "m_mount", "calls", "pkg/api.py", 20),
+        _link("fn_other", "fn_merge", "calls", "pkg/api.py", 25),
+        _link("t_mount", "m_mount", "calls", "tests/test_models.py", 4),
+        _link("t_mount", "fn_merge", "references", "tests/test_models.py", 8),
+        _link("f_adapters", "f_models", "imports_from", "pkg/adapters.py", 2),
+        _link("f_init", "f_models", "re_exports", "pkg/__init__.py", 1),
+        _link("f_models", "r_doc", "rationale_for", "pkg/models.py", 10),
+        _link("f_tests", "cls_session", "references", "tests/test_models.py", 2),
+    ]
+    return {
+        "directed": False,
+        "multigraph": False,
+        "nodes": nodes,
+        "links": links,
+        "built_at_commit": "test",
+    }
+
+
+def test_def_exact_case_does_not_match_lowercase_helper(graph):
+    result = terse.def_cmd(graph, "Session")
+    assert result.lines == ("pkg/models.py:10  class  Session",)
+    assert result.exit_code == 0
+
+
+def test_def_method_bare_and_qualified(graph):
+    assert terse.def_cmd(graph, "mount").lines == (
+        "pkg/models.py:12  method  Session.mount()",
+    )
+    assert terse.def_cmd(graph, "Session.mount").lines == (
+        "pkg/models.py:12  method  Session.mount()",
+    )
+
+
+def test_def_fuzzy_is_marked(graph):
+    result = terse.def_cmd(graph, "sess")
+    assert result.lines and all(line.startswith("~") for line in result.lines)
+
+
+def test_def_no_match_exit_4(graph):
+    result = terse.def_cmd(graph, "NoSuchThing")
+    assert result.exit_code == 4
+    assert result.lines == ("no match: NoSuchThing (try: rg -n 'NoSuchThing')",)
+
+
+def test_def_fuzzy_ambiguity_lists_candidates(graph):
+    result = terse.def_cmd(graph, "thing")
+    assert result.exit_code == 3
+    assert result.lines[0].startswith("ambiguous 'thing': 10 symbols (")
+
+
+def test_callers_reports_call_sites_and_qualifies_method(graph):
+    result = terse.callers_cmd(graph, "mount")
+    assert result.lines == (
+        "pkg/api.py:20  calls  consume()",
+        "tests/test_models.py:4  calls  test_mount()",
+    )
+
+
+def test_callers_files_only_collapses_to_paths(graph):
+    result = terse.callers_cmd(graph, "mount", files_only=True)
+    assert result.lines == ("pkg/api.py", "tests/test_models.py")
+
+
+def test_callers_no_edges_is_not_a_claim_of_no_callers(graph):
+    result = terse.callers_cmd(graph, "thing_0")
+    assert result.exit_code == 4
+    assert result.lines == (
+        "no call edges for thing_0 in graph (try: rg -n 'thing_0\\(')",
+    )
+
+
+def test_callees_projects_outgoing_calls(graph):
+    result = terse.callees_cmd(graph, "merge_setting")
+    assert result.lines == ("pkg/models.py:33  calls  prepare_request()",)
+
+
+def test_callees_on_a_class_includes_its_methods(graph):
+    result = terse.callees_cmd(graph, "Session")
+    assert "pkg/models.py:14  calls  prepare_request()" in result.lines
+
+
+def test_outline_is_one_file_sorted_and_excludes_docs(graph):
+    result = terse.outline_cmd(graph, "pkg/models.py")
+    assert result.lines == (
+        "10  class  Session",
+        "12  method  .mount()",
+        "30  function  merge_setting()",
+        "40  function  prepare_request()",
+    )
+
+
+def test_outline_accepts_unique_basename(graph):
+    assert terse.outline_cmd(graph, "adapters.py").lines == (
+        "5  class  HTTPAdapter",
+        "7  method  .send()",
+    )
+
+
+def test_outline_ambiguous_basename_lists_candidates(graph):
+    result = terse.outline_cmd(graph, "models.py")
+    assert result.exit_code == 3
+    assert "pkg/models.py" in result.lines[0]
+    assert "pkg2/models.py" in result.lines[0]
+
+
+def test_outline_no_file_exit_4(graph):
+    result = terse.outline_cmd(graph, "nope.py")
+    assert result.exit_code == 4
+    assert result.lines == ("no file in graph: nope.py (try: rg --files | rg 'nope.py')",)
+
+
+def test_importers_rolls_up_to_unique_files(graph):
+    result = terse.importers_cmd(graph, "pkg.models")
+    assert result.lines == ("pkg/__init__.py", "pkg/adapters.py")
+
+
+def test_importers_accepts_file_basename(graph):
+    result = terse.importers_cmd(graph, "models.py")
+    assert result.lines == ("pkg/__init__.py", "pkg/adapters.py")
+
+
+def test_tests_uses_edges_when_present(graph):
+    result = terse.tests_cmd(graph, "Session")
+    assert result.lines == ("tests/test_models.py",)
+
+
+def test_tests_marks_path_only_heuristic(graph):
+    result = terse.tests_cmd(graph, "prepare_request")
+    assert result.lines == (
+        "tests/test_models.py",
+        "# heuristic: label/path match, not a call edge",
+    )
+
+
+def test_tests_no_match_exit_4(graph):
+    result = terse.tests_cmd(graph, "NoSuchThing")
+    assert result.exit_code == 4
+
+
+def test_cap_and_all(graph):
+    calls = [
+        _link(f"fn_other_{i}", "fn_merge", "calls", "pkg/api.py", 100 + i)
+        for i in range(25)
+    ]
+    graph["nodes"].extend(
+        _node(f"fn_other_{i}", f"other_{i}()", "pkg/api.py", 100 + i, _callable=True)
+        for i in range(25)
+    )
+    graph["links"].extend(calls)
+    capped = terse.callers_cmd(graph, "merge_setting", cap=3)
+    assert len(capped.lines) == 4
+    assert capped.lines[-1] == "... 23 more (--all)"
+    full = terse.callers_cmd(graph, "merge_setting", show_all=True)
+    assert len(full.lines) == 26
+
+
+def test_run_cli_prints_and_sets_exit_code(graph, tmp_path, capsys):
+    path = tmp_path / "graph.json"
+    path.write_text(json.dumps(graph), encoding="utf-8")
+
+    terse.run_cli("def", ["Session", "--graph", str(path)])
+    assert capsys.readouterr().out == "pkg/models.py:10  class  Session\n"
+
+    with pytest.raises(SystemExit) as exc:
+        terse.run_cli("def", ["NoSuchThing", "--graph", str(path)])
+    assert exc.value.code == 4
+    assert capsys.readouterr().out.startswith("no match:")

@@ -1,0 +1,587 @@
+"""Terse, grep-shaped projections over graph.json.
+
+Each command answers one narrow question and prints at most a few lines:
+``path:line  kind  name`` for definitions, one call site per line for
+``callers``/``callees``, one path per line for ``importers``/``tests``, and
+``line  kind  name`` for a single-file ``outline``.  Nothing here traverses a
+neighbourhood, calls an LLM, or touches the network; every answer is a
+projection of ``nodes`` and ``links`` already in graph.json.
+"""
+
+from __future__ import annotations
+
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+EXIT_AMBIGUOUS = 3
+EXIT_NOT_FOUND = 4
+DEFAULT_CAP = 20
+_NAME_MAX = 44
+
+_IMPORT_RELATIONS = frozenset({"imports", "imports_from", "re_exports"})
+_CALL_RELATIONS = frozenset({"calls", "indirect_call"})
+
+
+@dataclass(frozen=True)
+class TerseResult:
+    """Lines to print plus the exit code that carries the verdict."""
+
+    lines: tuple[str, ...]
+    exit_code: int = 0
+
+
+class _Index:
+    """Plain dict lookups over the node-link JSON, links kept in order."""
+
+    def __init__(self, data: dict):
+        nodes = data.get("nodes") or []
+        links = data.get("links")
+        if links is None:
+            links = data.get("edges") or []
+        self.nodes: dict[str, dict] = {n["id"]: n for n in nodes if "id" in n}
+        self.links: list[dict] = [ln for ln in links if isinstance(ln, dict)]
+        self.method_parent: dict[str, str] = {}
+        self.methods: dict[str, list[str]] = {}
+        for ln in self.links:
+            if ln.get("relation") != "method":
+                continue
+            src, tgt = ln.get("source"), ln.get("target")
+            if src in self.nodes and tgt in self.nodes:
+                self.method_parent[tgt] = src
+                self.methods.setdefault(src, []).append(tgt)
+        self.incoming: dict[str, list[dict]] = {}
+        self.outgoing: dict[str, list[dict]] = {}
+        for ln in self.links:
+            self.incoming.setdefault(ln.get("target"), []).append(ln)
+            self.outgoing.setdefault(ln.get("source"), []).append(ln)
+
+    def label(self, nid: str) -> str:
+        node = self.nodes.get(nid) or {}
+        return str(node.get("label") or nid or "")
+
+    def display(self, nid: str) -> str:
+        """Method names qualified by their class (``Client.send()``)."""
+        label = self.label(nid)
+        parent = self.method_parent.get(nid)
+        if parent:
+            label = f"{self.label(parent)}.{label.lstrip('.')}"
+        return _truncate(label, _NAME_MAX)
+
+    def children(self, nid: str) -> list[str]:
+        """Method children of a class, so a class query also sees its methods."""
+        return list(self.methods.get(nid, ()))
+
+
+@dataclass(frozen=True)
+class _Resolved:
+    ids: tuple[str, ...]
+    tier: str  # exact | case | fuzzy | none
+
+
+def _truncate(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _bare(label: str) -> str:
+    """``.send()`` -> ``send`` so a bare name finds a method label."""
+    label = label.strip()
+    if label.endswith("()"):
+        label = label[:-2]
+    return label.lstrip(".")
+
+
+def _line_no(node: dict) -> str:
+    loc = node.get("source_location")
+    if loc is None:
+        return ""
+    text = str(loc).strip()
+    if text[:1] in ("L", "l"):
+        text = text[1:]
+    return text if text.isdigit() else ""
+
+
+def _kind(node: dict) -> str:
+    label = str(node.get("label") or "")
+    if node.get("_callable_class") or node.get("node_kind") == "class":
+        return "class"
+    type_path = str((node.get("metadata") or {}).get("type_path") or "")
+    if label.startswith(".") or ("." in type_path and not type_path.startswith(".")):
+        return "method"
+    return "function"
+
+
+def _is_symbol(node: dict) -> bool:
+    if node.get("file_type") not in (None, "code"):
+        return False
+    label = str(node.get("label") or "")
+    if not label or label.endswith((".py", ".md", ".json", ".toml", ".txt")):
+        return False
+    if node.get("_callable") or node.get("_callable_class"):
+        return True
+    return label.endswith("()")
+
+
+def _resolves_to_file(node: dict) -> bool:
+    path = str(node.get("source_file") or "")
+    label = str(node.get("label") or "")
+    return bool(path) and (
+        label == Path(path).name or label == path or label.endswith((".py", ".md", ".json"))
+    )
+
+
+def _resolve(index: _Index, name: str, *, symbols_only: bool = True) -> _Resolved:
+    """Exact case-sensitive label first, then case-folded, then substring.
+
+    The tier order is load-bearing: case-folding ``Request`` to ``request``
+    merged unrelated node families in the R3 prototype.
+    """
+    name = name.strip()
+    if not name:
+        return _Resolved((), "none")
+
+    def pool() -> list[dict]:
+        return list(index.nodes.values()) if not symbols_only else [
+            n for n in index.nodes.values() if _is_symbol(n)
+        ]
+
+    nodes = pool()
+    if "." in name and not name.endswith((".py", ".md")):
+        qualifier, member = name.rsplit(".", 1)
+        parents = [
+            n for n in nodes
+            if _bare(str(n.get("label") or "")) == qualifier
+            or str(n.get("label") or "") == qualifier
+        ]
+        hits: list[str] = []
+        for parent in parents:
+            for child in index.children(parent["id"]):
+                if _bare(index.label(child)) == member:
+                    hits.append(child)
+        if hits:
+            return _Resolved(tuple(dict.fromkeys(hits)), "exact")
+
+    exact = [
+        str(n["id"]) for n in nodes
+        if str(n.get("label") or "") == name or _bare(str(n.get("label") or "")) == name
+    ]
+    if exact:
+        return _Resolved(tuple(dict.fromkeys(exact)), "exact")
+
+    folded = [
+        str(n["id"]) for n in nodes
+        if _bare(str(n.get("label") or "")).casefold() == name.casefold()
+        or str(n.get("norm_label") or "").casefold() == name.casefold()
+    ]
+    if folded:
+        return _Resolved(tuple(dict.fromkeys(folded)), "case")
+
+    if len(name) < 2:
+        return _Resolved((), "none")
+    needle = name.casefold()
+    fuzzy = [
+        str(n["id"]) for n in nodes
+        if needle in _bare(str(n.get("label") or "")).casefold()
+        or needle in str(n.get("norm_label") or "").casefold()
+    ]
+    return _Resolved(tuple(dict.fromkeys(fuzzy)), "fuzzy") if fuzzy else _Resolved((), "none")
+
+
+def _cap(lines: list[str], cap: int, show_all: bool) -> tuple[str, ...]:
+    if show_all or cap <= 0 or len(lines) <= cap:
+        return tuple(lines)
+    return (*lines[:cap], f"... {len(lines) - cap} more (--all)")
+
+
+def _fmt_node(index: _Index, nid: str) -> str:
+    node = index.nodes[nid]
+    path = str(node.get("source_file") or "")
+    line = _line_no(node)
+    location = f"{path}:{line}" if path and line else (path or "?")
+    return f"{location}  {_kind(node)}  {index.display(nid)}"
+
+
+def _no_match(name: str, tried: str) -> TerseResult:
+    return TerseResult((f"no match: {name} (try: {tried})",), EXIT_NOT_FOUND)
+
+
+def def_cmd(data: dict, name: str, *, cap: int = DEFAULT_CAP, show_all: bool = False) -> TerseResult:
+    index = _Index(data)
+    resolved = _resolve(index, name)
+    if not resolved.ids:
+        return _no_match(name, f"rg -n '{name}'")
+    if resolved.tier == "fuzzy" and len(resolved.ids) > 8:
+        names = ", ".join(_truncate(index.display(n), 28) for n in resolved.ids[:6])
+        return TerseResult(
+            (f"ambiguous '{name}': {len(resolved.ids)} symbols ({names}, ...); refine the name",),
+            EXIT_AMBIGUOUS,
+        )
+    lines: list[str] = []
+    for nid in resolved.ids:
+        line = _fmt_node(index, nid)
+        if resolved.tier == "fuzzy":
+            line = "~" + line
+        lines.append(line)
+    lines = sorted(dict.fromkeys(lines), key=_sort_key)
+    return TerseResult(_cap(lines, cap, show_all))
+
+
+def _sort_key(line: str) -> tuple[str, int]:
+    location = line.lstrip("~").split("  ", 1)[0]
+    path, _, number = location.rpartition(":")
+    try:
+        return path, int(number)
+    except ValueError:
+        return location, 0
+
+
+def _site(index: _Index, link: dict, fallback: str) -> str:
+    path = str(link.get("source_file") or "")
+    if not path:
+        node = index.nodes.get(fallback) or {}
+        path = str(node.get("source_file") or "")
+    loc = str(link.get("source_location") or "")
+    if loc[:1] in ("L", "l"):
+        loc = loc[1:]
+    if path and loc.isdigit():
+        return f"{path}:{loc}"
+    return path or "?"
+
+
+def _inferred(link: dict) -> bool:
+    return link.get("confidence") == "INFERRED" or link.get("relation") == "indirect_call"
+
+
+def callers_cmd(
+    data: dict,
+    name: str,
+    *,
+    files_only: bool = False,
+    cap: int = DEFAULT_CAP,
+    show_all: bool = False,
+) -> TerseResult:
+    index = _Index(data)
+    resolved = _resolve(index, name)
+    if not resolved.ids:
+        return _no_match(name, f"rg -n '{name}\\('")
+    targets = set(resolved.ids)
+    seen: set[tuple[str, str, str]] = set()
+    rows: list[tuple[str, str]] = []
+    for target in targets:
+        for link in index.incoming.get(target, ()):
+            if link.get("relation") not in _CALL_RELATIONS:
+                continue
+            src = str(link.get("source") or "")
+            if not src or src == target:
+                continue
+            location = _site(index, link, src)
+            caller = index.display(src) if src in index.nodes else src
+            key = (location, caller, str(link.get("relation")))
+            if key in seen:
+                continue
+            seen.add(key)
+            rows.append((location, ("" if not _inferred(link) else "~") + caller))
+    if not rows:
+        return TerseResult((f"no call edges for {name} in graph (try: rg -n '{name}\\(')",), EXIT_NOT_FOUND)
+    rows.sort(key=lambda r: _sort_key(r[0]))
+    if files_only:
+        paths = sorted(dict.fromkeys(location.rpartition(":")[0] or location for location, _ in rows))
+        return TerseResult(_cap(paths, cap, show_all))
+    lines = [f"{loc}  calls  {caller}" for loc, caller in rows]
+    return TerseResult(_cap(lines, cap, show_all))
+
+
+def callees_cmd(
+    data: dict,
+    name: str,
+    *,
+    cap: int = DEFAULT_CAP,
+    show_all: bool = False,
+) -> TerseResult:
+    index = _Index(data)
+    resolved = _resolve(index, name)
+    if not resolved.ids:
+        return _no_match(name, f"rg -n 'def {name}'")
+    roots: list[str] = list(resolved.ids)
+    for nid in resolved.ids:
+        roots.extend(index.children(nid))
+    seen: set[tuple[str, str, str]] = set()
+    rows: list[tuple[str, str]] = []
+    for root in dict.fromkeys(roots):
+        for link in index.outgoing.get(root, ()):
+            if link.get("relation") not in _CALL_RELATIONS:
+                continue
+            tgt = str(link.get("target") or "")
+            if not tgt or tgt == root:
+                continue
+            location = _site(index, link, root)
+            target = index.display(tgt) if tgt in index.nodes else tgt
+            key = (location, target, str(link.get("relation")))
+            if key in seen:
+                continue
+            seen.add(key)
+            rows.append((location, ("" if not _inferred(link) else "~") + target))
+    if not rows:
+        return TerseResult((f"no call edges from {name} in graph (try: rg -n 'def {name}')",), EXIT_NOT_FOUND)
+    rows.sort(key=lambda r: _sort_key(r[0]))
+    lines = [f"{loc}  calls  {target}" for loc, target in rows]
+    return TerseResult(_cap(lines, cap, show_all))
+
+
+def _resolve_file(index: _Index, wanted: str) -> tuple[list[str], str]:
+    """Return (matching source_file paths, refusal)."""
+    wanted = wanted.replace("\\", "/").strip()
+    files = sorted({
+        str(n.get("source_file")) for n in index.nodes.values() if n.get("source_file")
+    })
+    for matches in (
+        [f for f in files if f == wanted],
+        [f for f in files if f.endswith("/" + wanted)],
+        [f for f in files if f.rsplit("/", 1)[-1] == wanted.rsplit("/", 1)[-1]],
+    ):
+        if len(matches) > 1:
+            names = ", ".join(matches[:6])
+            return [], f"ambiguous file '{wanted}': {len(matches)} candidates ({names}); use a longer path"
+        if matches:
+            return matches, ""
+    return [], ""
+
+
+def outline_cmd(data: dict, file: str) -> TerseResult:
+    index = _Index(data)
+    files, refusal = _resolve_file(index, file)
+    if refusal:
+        return TerseResult((refusal,), EXIT_AMBIGUOUS)
+    if not files:
+        return TerseResult((f"no file in graph: {file} (try: rg --files | rg '{file}')",), EXIT_NOT_FOUND)
+    path = files[0]
+    rows: list[tuple[int, str]] = []
+    for node in index.nodes.values():
+        if str(node.get("source_file") or "") != path or not _is_symbol(node):
+            continue
+        line = _line_no(node)
+        if line:
+            rows.append((int(line), f"{line}  {_kind(node)}  {_bare_label_for_outline(node)}"))
+    if not rows:
+        return TerseResult((f"no symbols in {path}",), EXIT_NOT_FOUND)
+    rows.sort(key=lambda r: r[0])
+    lines = list(dict.fromkeys(text for _, text in rows))
+    # A file outline is already bounded by file size; truncating it is worse
+    # than printing it, so there is deliberately no cap here.
+    return TerseResult(tuple(lines))
+
+
+def _bare_label_for_outline(node: dict) -> str:
+    return str(node.get("label") or "")
+
+
+def _resolve_module_files(index: _Index, target: str) -> list[str]:
+    files = sorted({
+        str(n.get("source_file")) for n in index.nodes.values() if n.get("source_file")
+    })
+    wanted = target.replace("\\", "/").strip()
+    exact = [f for f in files if f == wanted]
+    if exact:
+        return exact
+    suffix = [f for f in files if f.endswith("/" + wanted)]
+    if suffix:
+        return suffix
+    base = wanted.rsplit("/", 1)[-1]
+    by_base = [f for f in files if f.rsplit("/", 1)[-1] == base]
+    if by_base:
+        return by_base
+    dotted = target.replace(".", "/").strip("/")
+    module = [f for f in files if f == f"{dotted}.py" or f.endswith(f"/{dotted}.py")
+              or f == f"{dotted}/__init__.py" or f.endswith(f"/{dotted}/__init__.py")]
+    return module
+
+
+def importers_cmd(
+    data: dict,
+    target: str,
+    *,
+    cap: int = DEFAULT_CAP,
+    show_all: bool = False,
+) -> TerseResult:
+    index = _Index(data)
+    files = _resolve_module_files(index, target)
+    if not files:
+        return TerseResult((f"no file or module in graph: {target} (try: rg -l '{target}')",), EXIT_NOT_FOUND)
+    target_ids = {
+        nid for nid, n in index.nodes.items() if str(n.get("source_file") or "") in files
+    }
+    wanted = set(files)
+    importers: set[str] = set()
+    for target_id in target_ids:
+        for link in index.incoming.get(target_id, ()):
+            if link.get("relation") not in _IMPORT_RELATIONS:
+                continue
+            path = str(link.get("source_file") or "")
+            if not path:
+                src = index.nodes.get(str(link.get("source"))) or {}
+                path = str(src.get("source_file") or "")
+            if path and path not in wanted:
+                importers.add(path)
+    if not importers:
+        return TerseResult((f"no importers of {target} in graph (try: rg -l '{target}')",), EXIT_NOT_FOUND)
+    return TerseResult(_cap(sorted(importers), cap, show_all))
+
+
+def _is_test_file(path: str) -> bool:
+    parts = path.replace("\\", "/").split("/")
+    name = parts[-1] if parts else path
+    return (
+        any(part in {"test", "tests"} for part in parts[:-1])
+        or name.startswith("test_")
+        or name.endswith("_test.py")
+    )
+
+
+def tests_cmd(
+    data: dict,
+    name: str,
+    *,
+    cap: int = DEFAULT_CAP,
+    show_all: bool = False,
+) -> TerseResult:
+    index = _Index(data)
+    resolved = _resolve(index, name)
+    if not resolved.ids:
+        return _no_match(name, f"rg -l '{name}' tests")
+    targets = set(resolved.ids)
+    for nid in resolved.ids:
+        targets.update(index.children(nid))
+
+    test_ids = {
+        nid for nid, n in index.nodes.items()
+        if _is_test_file(str(n.get("source_file") or ""))
+    }
+    strong: set[str] = set()
+    for src in test_ids:
+        for link in index.outgoing.get(src, ()):
+            if link.get("relation") == "rationale_for":
+                continue
+            if link.get("target") in targets:
+                path = str(index.nodes[src].get("source_file") or "")
+                if path:
+                    strong.add(path)
+                break
+
+    if strong:
+        return TerseResult(_cap(sorted(strong), cap, show_all))
+
+    needle = name.casefold()
+    weak = {
+        str(index.nodes[nid].get("source_file") or "")
+        for nid in test_ids
+        if Path(str(index.nodes[nid].get("source_file") or "")).name != "__init__.py"
+        and (
+            needle in index.label(nid).casefold()
+            or needle in str(index.nodes[nid].get("source_file") or "").casefold()
+        )
+    }
+    weak.discard("")
+    if not weak:
+        return TerseResult(
+            (f"no tests found for {name} (heuristic: no test-file edges; try rg -l '{name}' tests)",),
+            EXIT_NOT_FOUND,
+        )
+    capped = _cap(sorted(weak), cap, show_all)
+    return TerseResult((*capped, "# heuristic: label/path match, not a call edge"))
+
+
+_USAGE = {
+    "def": "Usage: graphify def NAME [--graph path] [--limit N] [--all]",
+    "callers": "Usage: graphify callers NAME [-l|--files] [--graph path] [--limit N] [--all]",
+    "callees": "Usage: graphify callees NAME [--graph path] [--limit N] [--all]",
+    "outline": "Usage: graphify outline FILE [--graph path]",
+    "importers": "Usage: graphify importers TARGET [--graph path] [--limit N] [--all]",
+    "tests": "Usage: graphify tests NAME [--graph path] [--limit N] [--all]",
+}
+
+
+def _parse(rest: list[str], *, files_flag: bool = False) -> tuple[str, str, bool, int, bool]:
+    target = ""
+    graph = ""
+    show_all = False
+    files_only = False
+    cap = DEFAULT_CAP
+    i = 0
+    while i < len(rest):
+        arg = rest[i]
+        if arg == "--graph" and i + 1 < len(rest):
+            graph = rest[i + 1]
+            i += 2
+        elif arg.startswith("--graph="):
+            graph = arg.split("=", 1)[1]
+            i += 1
+        elif arg == "--limit" and i + 1 < len(rest):
+            try:
+                cap = max(1, int(rest[i + 1]))
+            except ValueError:
+                raise SystemExit(f"error: --limit needs an integer, got {rest[i + 1]!r}") from None
+            i += 2
+        elif arg.startswith("--limit="):
+            try:
+                cap = max(1, int(arg.split("=", 1)[1]))
+            except ValueError:
+                raise SystemExit(f"error: --limit needs an integer, got {arg!r}") from None
+            i += 1
+        elif arg == "--all":
+            show_all = True
+            i += 1
+        elif files_flag and arg in ("-l", "--files"):
+            files_only = True
+            i += 1
+        elif arg.startswith("-"):
+            raise SystemExit(f"error: unknown option {arg!r}")
+        elif not target:
+            target = arg
+            i += 1
+        else:
+            raise SystemExit(f"error: unexpected argument {arg!r}")
+    return target, graph, show_all, cap, files_only
+
+
+def run_cli(cmd: str, rest: list[str]) -> None:
+    """CLI wrapper: parse flags, load graph.json, print, set the exit code."""
+    if not rest or rest[0] in ("-h", "--help"):
+        print(_USAGE[cmd], file=sys.stderr)
+        raise SystemExit(1 if not rest else 0)
+    target, graph, show_all, cap, files_only = _parse(rest, files_flag=cmd == "callers")
+    if not target:
+        print(_USAGE[cmd], file=sys.stderr)
+        raise SystemExit(1)
+    from graphify.paths import out_path, read_graph_json
+    from graphify.security import check_graph_file_size_cap
+
+    gp = Path(graph).resolve() if graph else out_path("graph.json")
+    if not gp.exists():
+        print(f"error: graph file not found: {gp}", file=sys.stderr)
+        raise SystemExit(1)
+    try:
+        check_graph_file_size_cap(gp)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
+    data = read_graph_json(gp)
+    if "links" not in data and "edges" in data:
+        data = dict(data, links=data["edges"])
+
+    if cmd == "def":
+        result = def_cmd(data, target, cap=cap, show_all=show_all)
+    elif cmd == "callers":
+        result = callers_cmd(data, target, files_only=files_only, cap=cap, show_all=show_all)
+    elif cmd == "callees":
+        result = callees_cmd(data, target, cap=cap, show_all=show_all)
+    elif cmd == "outline":
+        result = outline_cmd(data, target)
+    elif cmd == "importers":
+        result = importers_cmd(data, target, cap=cap, show_all=show_all)
+    else:
+        result = tests_cmd(data, target, cap=cap, show_all=show_all)
+
+    for line in result.lines:
+        print(line)
+    if result.exit_code:
+        raise SystemExit(result.exit_code)
