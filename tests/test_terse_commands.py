@@ -122,6 +122,7 @@ def test_callers_reports_call_sites_and_qualifies_method(graph):
     assert result.lines == (
         "pkg/api.py:20  calls  consume()",
         "tests/test_models.py:4  calls  test_mount()",
+        r"# graph call edges; for dynamic calls also: rg -n 'mount\('",
     )
 
 
@@ -217,10 +218,10 @@ def test_cap_and_all(graph):
     )
     graph["links"].extend(calls)
     capped = terse.callers_cmd(graph, "merge_setting", cap=3)
-    assert len(capped.lines) == 4
-    assert capped.lines[-1] == "... 23 more (--all)"
+    assert len(capped.lines) == 5
+    assert capped.lines[-2] == "... 23 more (--all)"
     full = terse.callers_cmd(graph, "merge_setting", show_all=True)
-    assert len(full.lines) == 26
+    assert len(full.lines) == 27
 
 
 def test_run_cli_prints_and_sets_exit_code(graph, tmp_path, capsys):
@@ -234,3 +235,36 @@ def test_run_cli_prints_and_sets_exit_code(graph, tmp_path, capsys):
         terse.run_cli("def", ["NoSuchThing", "--graph", str(path)])
     assert exc.value.code == 4
     assert capsys.readouterr().out.startswith("no match:")
+
+
+def _two_sends(graph):
+    graph["nodes"].append(_node("cls_client", "Client", "pkg/client.py", 3, _callable=True, _callable_class=True))
+    graph["nodes"].append(_node("m_send2", ".send()", "pkg/client.py", 9, _callable=True))
+    graph["links"].append(_link("cls_client", "m_send2", "method"))
+    graph["links"].append(_link("fn_other", "m_send2", "calls", "pkg/api.py", 26))
+    return graph
+
+
+def test_callers_refuses_to_merge_two_definitions(graph):
+    result = terse.callers_cmd(_two_sends(graph), "send")
+    assert result.exit_code == terse.EXIT_AMBIGUOUS
+    assert result.lines == (
+        "ambiguous 'send': 2 definitions; pick one as Class.send or FILE:send",
+        "pkg/adapters.py:7  method  HTTPAdapter.send()",
+        "pkg/client.py:9  method  Client.send()",
+    )
+
+
+def test_callers_picks_one_definition_by_class_or_file(graph):
+    graph = _two_sends(graph)
+    by_class = terse.callers_cmd(graph, "Client.send")
+    by_file = terse.callers_cmd(graph, "client.py:send")
+    assert by_class.lines[0] == "pkg/api.py:26  calls  other()"
+    assert by_class.lines == by_file.lines
+
+
+def test_long_names_are_not_cut(graph):
+    graph["nodes"].append(_node("t_long", "test_" + "x" * 60 + "()", "tests/test_models.py", 50, _callable=True))
+    graph["links"].append(_link("t_long", "fn_merge", "calls", "tests/test_models.py", 51))
+    result = terse.callers_cmd(graph, "merge_setting", show_all=True)
+    assert any(line.endswith("test_" + "x" * 60 + "()") for line in result.lines)

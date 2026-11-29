@@ -17,7 +17,6 @@ from pathlib import Path
 EXIT_AMBIGUOUS = 3
 EXIT_NOT_FOUND = 4
 DEFAULT_CAP = 20
-_NAME_MAX = 44
 
 _IMPORT_RELATIONS = frozenset({"imports", "imports_from", "re_exports"})
 _CALL_RELATIONS = frozenset({"calls", "indirect_call"})
@@ -66,7 +65,7 @@ class _Index:
         parent = self.method_parent.get(nid)
         if parent:
             label = f"{self.label(parent)}.{label.lstrip('.')}"
-        return _truncate(label, _NAME_MAX)
+        return label
 
     def children(self, nid: str) -> list[str]:
         """Method children of a class, so a class query also sees its methods."""
@@ -146,6 +145,16 @@ def _resolve(index: _Index, name: str, *, symbols_only: bool = True) -> _Resolve
         ]
 
     nodes = pool()
+    path_part, sep, symbol = name.rpartition(":")
+    if sep and path_part and symbol and not symbol.isdigit():
+        wanted = path_part.replace("\\", "/")
+        in_file = {
+            nid for nid, n in index.nodes.items()
+            if (f := str(n.get("source_file") or "")) == wanted or f.endswith("/" + wanted)
+        }
+        inner = _resolve(index, symbol, symbols_only=symbols_only)
+        hits = tuple(i for i in inner.ids if i in in_file)
+        return _Resolved(hits, inner.tier if hits else "none")
     if "." in name and not name.endswith((".py", ".md")):
         qualifier, member = name.rsplit(".", 1)
         parents = [
@@ -199,6 +208,18 @@ def _fmt_node(index: _Index, nid: str) -> str:
     line = _line_no(node)
     location = f"{path}:{line}" if path and line else (path or "?")
     return f"{location}  {_kind(node)}  {index.display(nid)}"
+
+
+def _ambiguous(index: _Index, name: str, resolved: _Resolved) -> TerseResult | None:
+    """Several distinct definitions: list them instead of merging their edges."""
+    if len(resolved.ids) < 2 or resolved.tier == "fuzzy":
+        return None
+    lines = sorted(dict.fromkeys(_fmt_node(index, n) for n in resolved.ids), key=_sort_key)
+    if len(lines) < 2:
+        return None
+    member = _bare(name.rpartition(".")[2])
+    head = f"ambiguous '{name}': {len(lines)} definitions; pick one as Class.{member} or FILE:{member}"
+    return TerseResult((head, *_cap(lines, 8, False)), EXIT_AMBIGUOUS)
 
 
 def _no_match(name: str, tried: str) -> TerseResult:
@@ -262,8 +283,11 @@ def callers_cmd(
 ) -> TerseResult:
     index = _Index(data)
     resolved = _resolve(index, name)
+    member = _bare(name.rpartition(":")[2].rpartition(".")[2])
     if not resolved.ids:
-        return _no_match(name, f"rg -n '{name}\\('")
+        return _no_match(name, f"rg -n '{member}\\('")
+    if (refusal := _ambiguous(index, name, resolved)) is not None:
+        return refusal
     targets = set(resolved.ids)
     seen: set[tuple[str, str, str]] = set()
     rows: list[tuple[str, str]] = []
@@ -282,13 +306,14 @@ def callers_cmd(
             seen.add(key)
             rows.append((location, ("" if not _inferred(link) else "~") + caller))
     if not rows:
-        return TerseResult((f"no call edges for {name} in graph (try: rg -n '{name}\\(')",), EXIT_NOT_FOUND)
-    rows.sort(key=lambda r: _sort_key(r[0]))
+        return TerseResult((f"no call edges for {name} in graph (try: rg -n '{member}\\(')",), EXIT_NOT_FOUND)
+    rows.sort(key=lambda r: (_is_test_file(r[0]), _sort_key(r[0])))
     if files_only:
         paths = sorted(dict.fromkeys(location.rpartition(":")[0] or location for location, _ in rows))
         return TerseResult(_cap(paths, cap, show_all))
     lines = [f"{loc}  calls  {caller}" for loc, caller in rows]
-    return TerseResult(_cap(lines, cap, show_all))
+    trailer = f"# graph call edges; for dynamic calls also: rg -n '{member}\\('"
+    return TerseResult((*_cap(lines, cap, show_all), trailer))
 
 
 def callees_cmd(
@@ -302,6 +327,8 @@ def callees_cmd(
     resolved = _resolve(index, name)
     if not resolved.ids:
         return _no_match(name, f"rg -n 'def {name}'")
+    if (refusal := _ambiguous(index, name, resolved)) is not None:
+        return refusal
     roots: list[str] = list(resolved.ids)
     for nid in resolved.ids:
         roots.extend(index.children(nid))
@@ -448,6 +475,8 @@ def tests_cmd(
     resolved = _resolve(index, name)
     if not resolved.ids:
         return _no_match(name, f"rg -l '{name}' tests")
+    if (refusal := _ambiguous(index, name, resolved)) is not None:
+        return refusal
     targets = set(resolved.ids)
     for nid in resolved.ids:
         targets.update(index.children(nid))
