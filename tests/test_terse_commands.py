@@ -304,3 +304,15 @@ def test_callers_lists_every_site_inside_a_confirmed_caller(tmp_path):
     )
     without_root = terse.callers_cmd(graph, "target")
     assert without_root.lines[:-1] == ("pkg/m.py:5  calls  outer()",)
+
+
+def test_with_code_appends_the_source_line(tmp_path):
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "m.py").write_text("def f(a, b):\n    return g(a)\n", encoding="utf-8")
+    rows = ("pkg/m.py:2  calls  f()", "~pkg/m.py:1  function  f()", "missing.py:3  calls  x()", "# trailer")
+    assert terse.with_code(rows, tmp_path) == (
+        "pkg/m.py:2  calls  f()  | return g(a)",
+        "~pkg/m.py:1  function  f()  | def f(a, b):",
+        "missing.py:3  calls  x()",
+        "# trailer",
+    )

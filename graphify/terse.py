@@ -590,6 +590,38 @@ def tests_cmd(
     return TerseResult((*capped, "# heuristic: label/path match, not a call edge"))
 
 
+_CODE_MAX = 90
+
+
+def with_code(lines: tuple[str, ...], root: Path) -> tuple[str, ...]:
+    """Append the source line to each ``path:line`` row, the way rg -n prints it.
+
+    The agent can then answer from the output instead of opening the file.
+    Rows whose file or line cannot be read are left as they are.
+    """
+    cache: dict[str, list[str] | None] = {}
+    out: list[str] = []
+    for row in lines:
+        location = row.lstrip("~").split("  ", 1)[0]
+        path, _, number = location.rpartition(":")
+        if not path or not number.isdigit():
+            out.append(row)
+            continue
+        if path not in cache:
+            try:
+                cache[path] = (root / path).read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                cache[path] = None
+        text = cache[path]
+        index = int(number) - 1
+        if not text or not 0 <= index < len(text):
+            out.append(row)
+            continue
+        code = _truncate(text[index].strip(), _CODE_MAX)
+        out.append(f"{row}  | {code}" if code else row)
+    return tuple(out)
+
+
 _USAGE = {
     "def": "Usage: graphify def NAME [--graph path] [--limit N] [--all]",
     "callers": "Usage: graphify callers NAME [-l|--files] [--graph path] [--limit N] [--all]",
@@ -668,10 +700,10 @@ def run_cli(cmd: str, rest: list[str]) -> None:
     if "links" not in data and "edges" in data:
         data = dict(data, links=data["edges"])
 
+    root = gp.parent.parent if gp.parent.name == "graphify-out" else Path.cwd()
     if cmd == "def":
         result = def_cmd(data, target, cap=cap, show_all=show_all)
     elif cmd == "callers":
-        root = gp.parent.parent if gp.parent.name == "graphify-out" else Path.cwd()
         result = callers_cmd(data, target, files_only=files_only, cap=cap, show_all=show_all, root=root)
     elif cmd == "callees":
         result = callees_cmd(data, target, cap=cap, show_all=show_all)
@@ -682,7 +714,10 @@ def run_cli(cmd: str, rest: list[str]) -> None:
     else:
         result = tests_cmd(data, target, cap=cap, show_all=show_all)
 
-    for line in result.lines:
+    lines = result.lines
+    if cmd in ("def", "callers", "callees") and not result.exit_code and not files_only:
+        lines = with_code(lines, root)
+    for line in lines:
         print(line)
     if result.exit_code:
         raise SystemExit(result.exit_code)
