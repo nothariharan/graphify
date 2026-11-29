@@ -1361,33 +1361,46 @@ def _alias_index(nodes: "Iterable[tuple[str, dict]]") -> dict[str, str]:
     from graphify.extractors.resolution import _PYTHON_STDLIB_MODULE_NAMES
 
     alias_candidates: dict[str, set[str]] = {}
+    # Everything derived from the path alone, once per distinct source_file: a
+    # graph has ~10 nodes per file and each one re-parsed the same Path, stem and
+    # old-stem forms (all pure functions of the string).
+    per_file: dict[str, "tuple[str, str, tuple[str, ...]] | None"] = {}
     for nid, attrs in nodes:
         if not isinstance(nid, str) or not isinstance(attrs, dict):
             continue
         sf = attrs.get("source_file")
         if not sf:
             continue
-        rel = Path(str(sf))
-        if _is_abs(str(sf)):
+        sf_str = str(sf)
+        info = per_file.get(sf_str, False)
+        if info is False:
+            info = None
+            if not _is_abs(sf_str):
+                rel = Path(sf_str)
+                new_stem = make_id(_fs(rel))
+                if new_stem:
+                    is_py_stdlib_stem = (
+                        rel.suffix.lower() in (".py", ".pyi")
+                        and make_id(rel.stem) in _PYTHON_STDLIB_MODULE_NAMES
+                    )
+                    old_stems = tuple(
+                        old_stem for old_stem in _old_file_stems(rel)
+                        if old_stem != new_stem
+                        and not (is_py_stdlib_stem and old_stem in _PYTHON_STDLIB_MODULE_NAMES)
+                    )
+                    info = (new_stem, rel.name, old_stems)
+            per_file[sf_str] = info
+        if info is None:
             continue
-        new_stem = make_id(_fs(rel))
-        if not new_stem:
-            continue
-        is_py_stdlib_stem = (
-            rel.suffix.lower() in (".py", ".pyi")
-            and make_id(rel.stem) in _PYTHON_STDLIB_MODULE_NAMES
-        )
-        if str(attrs.get("label", "")) == rel.name:
+        new_stem, rel_name, old_stems = info
+        if str(attrs.get("label", "")) == rel_name:
             suffix = ""  # this node IS the file, whatever its (possibly salted) id
         else:
             suffix = ""
-            if _normalize_id(nid).startswith(new_stem):
-                suffix = _normalize_id(nid)[len(new_stem):]  # leading "_entity" or ""
-        for old_stem in _old_file_stems(rel):
-            if old_stem == new_stem:
-                continue
-            if is_py_stdlib_stem and old_stem in _PYTHON_STDLIB_MODULE_NAMES:
-                continue
+            norm_nid = _normalize_id(nid)
+            if norm_nid.startswith(new_stem):
+                suffix = norm_nid[len(new_stem):]  # leading "_entity" or ""
+        for old_stem in old_stems:
             alias = old_stem + suffix
             alias_candidates.setdefault(_normalize_id(alias), set()).add(nid)
             alias_candidates.setdefault(alias, set()).add(nid)
