@@ -6,6 +6,7 @@ module. The path-redirect (`graphify <path>` -> extract) re-enters via a lazy
 import of main to avoid a cli<->__main__ import cycle.
 """
 from __future__ import annotations
+import io
 import json
 import math
 import os
@@ -279,14 +280,45 @@ def _rel_to_root(file_path: str, root: "Path") -> "str | None":
 def _search_hint_terms(t: dict) -> list[str]:
     """Words the agent searched for: the Grep `pattern`, or the pattern argument of
     a shell content search. Empty when there is nothing to go on."""
+    return _pattern_terms(_search_pattern(t))
+
+
+# A search for one name, optionally after a declaration keyword: `Session`,
+# `class Session`, `def load_config\(`, `\bparse_url\b`, `http.client`.
+_POINT_LOOKUP_NAME_RE = re.compile(r"[A-Za-z_]\w*(?:(?:\.|::)[A-Za-z_]\w*)*")
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _is_point_lookup(pattern: str) -> bool:
+    """Whether a search pattern looks up a single name.
+
+    grep answers that in a line or two; the graph reminder and its node hint cost
+    more tokens than the result, so the guard stays quiet for it.
+    """
+    p = re.sub(r"\\[b<>]", "", pattern.strip()).removeprefix("^").removesuffix("$")
+    p = re.sub(r"\\s[+*]?|\s+", " ", p)
+    p = re.sub(r"\\?\($", "", p).strip()
+    words = p.split(" ")
+    if len(words) == 2 and words[0] in _HINT_KEYWORDS:
+        words = words[1:]
+    return len(words) == 1 and words[0] not in _HINT_KEYWORDS \
+        and bool(_POINT_LOOKUP_NAME_RE.fullmatch(words[0]))
+
+
+def _search_pattern(t: dict) -> str:
+    """The Grep `pattern`, or the pattern argument of a shell content search.
+    Empty when there is nothing to go on."""
     cmd = str(t.get("command") or "")
     if not cmd:
-        return _pattern_terms(str(t.get("pattern") or ""))
+        return str(t.get("pattern") or "")
     import shlex
     try:
         tokens = shlex.split(cmd)
     except ValueError:
-        return []
+        return ""
     for i, tok in enumerate(tokens):
         name = tok.replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
         # Content searches only: find/fd match file names, which labels do not, and
@@ -296,15 +328,15 @@ def _search_hint_terms(t: dict) -> list[str]:
         rest = iter(tokens[i + 1:])
         for arg in rest:
             if arg in ("-e", "--regexp"):
-                return _pattern_terms(next(rest, ""))
+                return next(rest, "")
             if arg in _HINT_VALUE_FLAGS:
                 next(rest, None)
                 continue
             if arg.startswith("-"):
                 continue
-            return _pattern_terms(arg)  # the first positional argument is the pattern
-        return []
-    return []
+            return arg  # the first positional argument is the pattern
+        return ""
+    return ""
 
 
 def _hint_text(value: object, cap: int) -> str:
@@ -1230,6 +1262,69 @@ def _query_stamp_fresh() -> bool:
         return False
 
 
+_SMALL_CORPUS_TOKENS_DEFAULT = 50_000
+_SMALL_CORPUS_NOTE = (
+    'graphify: this project is small (~{tokens} tokens of indexed text), so grep and '
+    'direct reads cost fewer tokens here than `graphify query`. Search and read '
+    'files directly; the graph is for questions that cross many files.'
+)
+_BYTES_PER_TOKEN = 4
+# A manifest entry is ~180 bytes, so this caps the parse near 1,000 files, far
+# past any corpus that fits under the token limit.
+_SMALL_CORPUS_MANIFEST_CAP = 200_000
+_NON_TEXT_EXTS = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".pdf", ".docx", ".xlsx",
+    ".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".mp3", ".wav", ".m4a", ".ogg",
+})
+
+
+def _small_corpus_tokens() -> int:
+    """GRAPHIFY_SMALL_CORPUS_TOKENS, or the default; 0 turns the bypass off."""
+    raw = os.environ.get("GRAPHIFY_SMALL_CORPUS_TOKENS", "").strip()
+    if not raw:
+        return _SMALL_CORPUS_TOKENS_DEFAULT
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return _SMALL_CORPUS_TOKENS_DEFAULT
+
+
+def _small_corpus_size() -> "int | None":
+    """Estimated tokens in the files the graph indexes (4 bytes per token), or
+    None when they reach GRAPHIFY_SMALL_CORPUS_TOKENS.
+
+    Reads manifest.json and stats each text file it lists, stopping as soon as
+    the running total passes the limit. Any doubt (no manifest, an oversized or
+    unreadable one) answers None, which keeps the reminders as they were.
+    """
+    from graphify.paths import out_path
+    limit = _small_corpus_tokens() * _BYTES_PER_TOKEN
+    if limit <= 0:
+        return None
+    try:
+        mp = out_path("manifest.json")
+        if mp.stat().st_size > _SMALL_CORPUS_MANIFEST_CAP:
+            return None
+        manifest = json.loads(mp.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(manifest, dict) or not manifest:
+        return None
+    root = Path(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+    total = 0
+    for key in manifest:
+        p = Path(str(key))
+        if p.suffix.lower() in _NON_TEXT_EXTS:
+            continue
+        try:
+            total += (p if p.is_absolute() else root / p).stat().st_size
+        except OSError:
+            continue
+        if total >= limit:
+            return None
+    return total // _BYTES_PER_TOKEN
+
+
 def _nudge_allowed(payload: dict) -> bool:
     """Whether to emit a soft read/search nudge for this tool call (#3435).
 
@@ -1622,6 +1717,38 @@ def _search_is_outside_project(tool_input: dict) -> bool:
 
 
 def _run_hook_guard(kind: str, strict: bool = False) -> None:
+    """Run the guard; on a small corpus, swap its reminder for the small-corpus note.
+
+    Under GRAPHIFY_SMALL_CORPUS_TOKENS of indexed text, grep and plain reads cost
+    less than the graph queries the reminder points to, so the reminder (and the
+    strict-mode block) would add tokens instead of saving them. The note says so,
+    which also overrides the always-on "query the graph first" rule the agent
+    was given at install. It keeps the reminder's per-session budget, and the
+    size check runs only when there is a reminder to replace.
+    """
+    real_stdout = sys.stdout
+    buf = io.StringIO()
+    sys.stdout = buf
+    try:
+        _hook_guard_reminder(kind, strict)
+    finally:
+        sys.stdout = real_stdout
+    out = buf.getvalue()
+    tokens = _small_corpus_size() if out else None
+    if tokens is None:
+        sys.stdout.write(out)
+        return
+    note = _SMALL_CORPUS_NOTE.format(tokens=f"{round(tokens, -3):,}")
+    if kind == "gemini":
+        payload = {"decision": "allow", "additionalContext": note}
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+        return
+    event = "SessionStart" if kind == "compact" else "PreToolUse"
+    payload = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": note}}
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+
+def _hook_guard_reminder(kind: str, strict: bool = False) -> None:
     """Shell-agnostic PreToolUse guard (#522).
 
     Reads the tool-call JSON from stdin and, when a fresh in-project knowledge graph
@@ -1700,6 +1827,8 @@ def _run_hook_guard(kind: str, strict: bool = False) -> None:
                 and d.get("tool_name") in (None, "Grep")
             is_bash_search = bool(cmd_str) and _bash_invokes_search(cmd_str)
             if not (is_grep_tool or is_bash_search) or not out_path("graph.json").is_file():
+                return
+            if _env_flag("GRAPHIFY_HOOK_SKIP_LOOKUPS") and _is_point_lookup(_search_pattern(t)):
                 return
             # #5132: unlike Read, the search nudge never checked graph freshness
             # at all, so an agent kept being pointed at a graph that had gone

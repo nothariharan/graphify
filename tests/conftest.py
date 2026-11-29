@@ -78,6 +78,15 @@ def _isolate_backend_env(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_small_corpus_bypass(monkeypatch):
+    """Hook-guard tests build tiny projects, which the small-corpus bypass
+    would silence. Turn it off so they test the reminders themselves;
+    test_hook_small_corpus.py clears this to test the bypass."""
+    monkeypatch.setenv("GRAPHIFY_SMALL_CORPUS_TOKENS", "0")
+    monkeypatch.delenv("GRAPHIFY_HOOK_SKIP_LOOKUPS", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _cold_stat_index(monkeypatch):
     """Cold-start the module-global stat index before every test.
 
