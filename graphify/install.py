@@ -45,6 +45,13 @@ except Exception:
 from graphify.paths import GRAPHIFY_OUT as _GRAPHIFY_OUT
 from graphify.paths import os_replace_with_fallback as _os_replace_with_fallback
 from graphify.paths import write_text_atomic as _write_text_atomic
+from graphify.small_corpus import (
+    _BYTES_PER_TOKEN,
+    _NON_TEXT_EXTS,
+    _SMALL_CORPUS_MANIFEST_CAP,
+    _SMALL_CORPUS_NOTE,
+    _SMALL_CORPUS_TOKENS_DEFAULT,
+)
 
 
 def _skill_lock_path(skill_dir: Path) -> Path:
@@ -1863,7 +1870,8 @@ def _uninstall_kilo_plugin(project_dir: Path) -> None:
 _OPENCODE_PLUGIN_JS = """\
 // graphify OpenCode plugin
 // Injects a knowledge graph reminder before the first shell command of a
-// session when the graph exists.
+// session when the graph exists. On a small corpus it instead tells the agent,
+// in the system prompt, to grep and read directly.
 //
 // One file for both runtimes. OpenCode 2 reads `id` and `setup()` from the
 // default export; OpenCode 1 (1.3.4 and later) reads `server()` from it. Each
@@ -1875,8 +1883,8 @@ _OPENCODE_PLUGIN_JS = """\
 // backticks inside the double-quoted echo trigger command substitution,
 // which both corrupts tool output and silently executes the very graphify
 // command we are only suggesting. Plain words render fine in opencode's TUI.
-import { existsSync } from "fs";
-import { join } from "path";
+import { existsSync, readFileSync, statSync } from "fs";
+import { isAbsolute, join } from "path";
 
 // ';' not '&&' — Windows PowerShell 5.1 rejects '&&' as a statement
 // separator, breaking the first shell command of the session (#1646).
@@ -1884,6 +1892,45 @@ const REMINDER =
   'echo "[graphify] knowledge graph at graphify-out/. For focused questions, run graphify query with your question (scoped subgraph, usually much smaller than GRAPH_REPORT.md) instead of grepping raw files. Read GRAPH_REPORT.md only for broad architecture context." ; ';
 
 const hasGraph = (directory) => existsSync(join(directory, "graphify-out", "graph.json"));
+
+// On a small corpus grep and plain reads cost fewer tokens than graph queries,
+// so the system prompt says so and the shell reminder is dropped. The size is
+// the indexed text from manifest.json at 4 bytes per token, the same estimate
+// graphify hook-guard uses. Any doubt answers null, which keeps the reminder.
+const SMALL_NOTE = __SMALL_NOTE__;
+const NON_TEXT = new Set(__NON_TEXT__);
+const sizes = new Map();
+const smallCorpusTokens = (directory) => {
+  const raw = Number.parseInt(process.env.GRAPHIFY_SMALL_CORPUS_TOKENS ?? "", 10);
+  const limit = (Number.isNaN(raw) || raw < 0 ? __SMALL_DEFAULT__ : raw) * __BYTES_PER_TOKEN__;
+  if (limit <= 0 || !hasGraph(directory)) return null;
+  try {
+    const manifestPath = join(directory, "graphify-out", "manifest.json");
+    const stat = statSync(manifestPath);
+    if (stat.size > __MANIFEST_CAP__) return null;
+    const key = `${manifestPath}:${stat.mtimeMs}:${limit}`;
+    if (sizes.has(key)) return sizes.get(key);
+    let total = 0;
+    let tokens = null;
+    for (const file of Object.keys(JSON.parse(readFileSync(manifestPath, "utf8")))) {
+      const dot = file.lastIndexOf(".");
+      if (dot >= 0 && NON_TEXT.has(file.slice(dot).toLowerCase())) continue;
+      try {
+        total += statSync(isAbsolute(file) ? file : join(directory, file)).size;
+      } catch {
+        continue;
+      }
+      if (total >= limit) break;
+    }
+    if (total > 0 && total < limit) tokens = Math.floor(total / __BYTES_PER_TOKEN__);
+    sizes.set(key, tokens);
+    return tokens;
+  } catch {
+    return null;
+  }
+};
+const smallNote = (tokens) =>
+  SMALL_NOTE.replace("{tokens}", (Math.round(tokens / 1000) * 1000).toLocaleString("en-US"));
 
 // A project and a directory above it (often ~) can each hold a copy of this
 // file, and OpenCode loads both. OpenCode 2 fails the second plugin with the
@@ -1898,10 +1945,15 @@ export default {
   // OpenCode 2: the command tool is "shell", and one server outlives many
   // sessions, so the reminder is tracked per session.
   async setup(ctx) {
+    await ctx.session?.hook?.("context", (event) => {
+      const tokens = smallCorpusTokens(ctx.location.directory);
+      if (tokens !== null) event.system.push({ type: "text", text: smallNote(tokens) });
+    });
     await ctx.tool.hook("execute.before", (event) => {
       if (event.tool !== "shell" || typeof event.input?.command !== "string") return;
       if (reminded.has(event.sessionID)) return;
       if (!hasGraph(ctx.location.directory)) return;
+      if (smallCorpusTokens(ctx.location.directory) !== null) return;
 
       event.input = { ...event.input, command: REMINDER + event.input.command };
       reminded.add(event.sessionID);
@@ -1912,10 +1964,15 @@ export default {
   // the session, so the reminder is tracked per project directory.
   async server({ directory }) {
     return {
+      "experimental.chat.system.transform": async (_input, output) => {
+        const tokens = smallCorpusTokens(directory);
+        if (tokens !== null) output.system.push(smallNote(tokens));
+      },
       "tool.execute.before": async (input, output) => {
         if (input.tool !== "bash" || typeof output.args?.command !== "string") return;
         if (reminded.has(directory)) return;
         if (!hasGraph(directory)) return;
+        if (smallCorpusTokens(directory) !== null) return;
 
         output.args.command = REMINDER + output.args.command;
         reminded.add(directory);
@@ -1924,6 +1981,14 @@ export default {
   },
 };
 """
+_OPENCODE_PLUGIN_JS = (
+    _OPENCODE_PLUGIN_JS
+    .replace("__SMALL_NOTE__", json.dumps(_SMALL_CORPUS_NOTE))
+    .replace("__NON_TEXT__", json.dumps(sorted(_NON_TEXT_EXTS)))
+    .replace("__SMALL_DEFAULT__", str(_SMALL_CORPUS_TOKENS_DEFAULT))
+    .replace("__BYTES_PER_TOKEN__", str(_BYTES_PER_TOKEN))
+    .replace("__MANIFEST_CAP__", str(_SMALL_CORPUS_MANIFEST_CAP))
+)
 _OPENCODE_PLUGIN_PATH = Path(".opencode") / "plugins" / "graphify.js"
 _OPENCODE_CONFIG_PATH = Path(".opencode") / "opencode.json"
 

@@ -15,6 +15,13 @@ import sys
 import time
 from graphify.paths import GRAPHIFY_OUT as _GRAPHIFY_OUT
 from graphify.paths import graph_root_for as _graph_root_for
+from graphify.small_corpus import (
+    _BYTES_PER_TOKEN,
+    _NON_TEXT_EXTS,
+    _SMALL_CORPUS_MANIFEST_CAP,
+    _SMALL_CORPUS_NOTE,
+    _SMALL_CORPUS_TOKENS_DEFAULT,
+)
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 
@@ -1260,22 +1267,6 @@ def _query_stamp_fresh() -> bool:
         return (time.time() - out_path("cache", "last_query_stamp").stat().st_mtime) < ttl
     except Exception:
         return False
-
-
-_SMALL_CORPUS_TOKENS_DEFAULT = 50_000
-_SMALL_CORPUS_NOTE = (
-    'graphify: this project is small (~{tokens} tokens of indexed text), so grep and '
-    'direct reads cost fewer tokens here than `graphify query`, and the rule to '
-    'query the graph before searching does not apply. Search and read files directly.'
-)
-_BYTES_PER_TOKEN = 4
-# A manifest entry is ~180 bytes, so this caps the parse near 1,000 files, far
-# past any corpus that fits under the token limit.
-_SMALL_CORPUS_MANIFEST_CAP = 200_000
-_NON_TEXT_EXTS = frozenset({
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".pdf", ".docx", ".xlsx",
-    ".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".mp3", ".wav", ".m4a", ".ogg",
-})
 
 
 def _small_corpus_tokens() -> int:

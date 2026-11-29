@@ -1101,7 +1101,7 @@ def test_opencode_plugin_default_export_serves_both_runtimes(tmp_path):
     assert '"@opencode' not in body, "no import from an opencode package"
 
 
-def _run_opencode_plugin_harness(tmp_path, body):
+def _run_opencode_plugin_harness(tmp_path, body, files=None):
     """Run `body` (JavaScript) with the installed plugin imported as `plugin`,
     a second copy of the file at another path as `other`, and the helpers
     `v2(plugin, directory)` / `v1(plugin, directory)` that drive a plugin the
@@ -1117,6 +1117,11 @@ def _run_opencode_plugin_harness(tmp_path, body):
     _agents_install(tmp_path, "opencode")
     (tmp_path / "graphify-out").mkdir()
     (tmp_path / "graphify-out" / "graph.json").write_text("{}")
+    if files is not None:
+        for name, size in files.items():
+            (tmp_path / name).write_bytes(b"x" * size)
+        manifest = {name: {"mtime": 0} for name in files}
+        (tmp_path / "graphify-out" / "manifest.json").write_text(_json.dumps(manifest))
     (tmp_path / "empty").mkdir()
     installed = (tmp_path / ".opencode" / "plugins" / "graphify.js").read_text()
     # .mjs so node treats the copies as ES modules whatever its version.
@@ -1136,19 +1141,23 @@ const empty = {_json.dumps(str(tmp_path / "empty"))};
 
 const v2 = async (plugin, directory) => {{
   let hook;
+  let contextHook = () => {{}};
   const registered = [];
   await plugin.setup({{
     location: {{ directory }},
     tool: {{ hook: async (name, fn) => {{ registered.push(name); hook = fn; }} }},
+    session: {{ hook: async (name, fn) => {{ if (name === "context") contextHook = fn; }} }},
   }});
   const fire = (event) => {{ hook(event); return event.input.command; }};
   const run = (tool, sessionID, command) => fire({{ tool, sessionID, input: {{ command }} }});
-  return {{ registered, run, fire }};
+  const system = () => {{ const event = {{ system: [] }}; contextHook(event); return event.system; }};
+  return {{ registered, run, fire, system }};
 }};
 const v1 = async (plugin, directory) => {{
   const hooks = await plugin.server({{ directory }});
   const fire = async (tool, output) => {{ await hooks["tool.execute.before"]({{ tool }}, output); return output.args.command; }};
-  return Object.assign((tool, command) => fire(tool, {{ args: {{ command }} }}), {{ fire }});
+  const system = async () => {{ const output = {{ system: [] }}; await hooks["experimental.chat.system.transform"]({{}}, output); return output.system; }};
+  return Object.assign((tool, command) => fire(tool, {{ args: {{ command }} }}), {{ fire, system }});
 }};
 
 const result = await (async () => {{
@@ -1164,6 +1173,56 @@ console.log(JSON.stringify({{ exports: Object.keys(mod), ...result }}));
 
 def _opencode_reminded(command):
     return command.startswith('echo "[graphify] ') and command.endswith('" ; ls')
+
+
+_SMALL_CORPUS_PROBE = """
+  const two = await v2(plugin, graph);
+  const one = await v1(other, graph);
+  return {
+    v2System: two.system(),
+    v2Command: two.run("shell", "s1", "ls"),
+    v1System: await one.system(),
+    v1Command: await one("bash", "ls"),
+  };
+"""
+
+
+def test_opencode_plugin_tells_a_small_corpus_to_grep_directly(tmp_path, monkeypatch):
+    """Under the size limit both runtimes put the grep-directly note in the
+    system prompt and drop the shell reminder."""
+    monkeypatch.delenv("GRAPHIFY_SMALL_CORPUS_TOKENS", raising=False)
+    seen = _run_opencode_plugin_harness(
+        tmp_path, _SMALL_CORPUS_PROBE, files={"a.py": 4_000, "logo.png": 5_000_000})
+    [part] = seen["v2System"]
+    assert part["type"] == "text"
+    assert "~1,000 tokens" in part["text"] and "directly" in part["text"]
+    assert seen["v1System"] == [part["text"]]
+    assert seen["v2Command"] == "ls"
+    assert seen["v1Command"] == "ls"
+
+
+def test_opencode_plugin_keeps_the_reminder_on_a_large_corpus(tmp_path, monkeypatch):
+    monkeypatch.delenv("GRAPHIFY_SMALL_CORPUS_TOKENS", raising=False)
+    seen = _run_opencode_plugin_harness(
+        tmp_path, _SMALL_CORPUS_PROBE, files={"a.py": 300_000})
+    assert seen["v2System"] == [] and seen["v1System"] == []
+    assert _opencode_reminded(seen["v2Command"])
+    assert _opencode_reminded(seen["v1Command"])
+
+
+def test_opencode_plugin_small_corpus_note_can_be_turned_off(tmp_path, monkeypatch):
+    monkeypatch.setenv("GRAPHIFY_SMALL_CORPUS_TOKENS", "0")
+    seen = _run_opencode_plugin_harness(
+        tmp_path, _SMALL_CORPUS_PROBE, files={"a.py": 4_000})
+    assert seen["v2System"] == []
+    assert _opencode_reminded(seen["v2Command"])
+
+
+def test_opencode_plugin_without_a_manifest_keeps_the_reminder(tmp_path, monkeypatch):
+    monkeypatch.delenv("GRAPHIFY_SMALL_CORPUS_TOKENS", raising=False)
+    seen = _run_opencode_plugin_harness(tmp_path, _SMALL_CORPUS_PROBE)
+    assert seen["v2System"] == []
+    assert _opencode_reminded(seen["v2Command"])
 
 
 def test_opencode_plugin_prepends_the_reminder_on_opencode_2(tmp_path):
