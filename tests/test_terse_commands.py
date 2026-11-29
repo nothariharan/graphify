@@ -367,3 +367,21 @@ def test_run_cli_depth_and_chain(graph, tmp_path, capsys):
     assert "  pkg/cli.py:6  calls  top()" in capsys.readouterr().out.splitlines()
     terse.run_cli("chain", ["top", "prepare_request", "--graph", str(path)])
     assert capsys.readouterr().out.splitlines()[0] == "pkg/cli.py:6  top() -> consume()"
+
+
+@pytest.mark.parametrize(
+    "path, expected",
+    [
+        ("pkg/api/login_test.go", True),
+        ("src/app.test.ts", True),
+        ("src/app.spec.tsx", True),
+        ("src/FooTest.java", True),
+        ("tests/helpers.py", True),
+        ("pkg/test_utils.py", True),
+        ("pkg/api/login.go", False),
+        ("pkg/contest.go", False),
+        ("src/latest.ts", False),
+    ],
+)
+def test_is_test_file_across_languages(path, expected):
+    assert terse._is_test_file(path) is expected

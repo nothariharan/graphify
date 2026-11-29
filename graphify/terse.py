@@ -631,13 +631,16 @@ def importers_cmd(
     return TerseResult(_cap(sorted(importers), cap, show_all))
 
 
+_TEST_NAME = re.compile(r"(?:_test|\.test|\.spec|Test|Tests)\.\w+$")
+
+
 def _is_test_file(path: str) -> bool:
     parts = path.replace("\\", "/").split("/")
     name = parts[-1] if parts else path
     return (
         any(part in {"test", "tests"} for part in parts[:-1])
         or name.startswith("test_")
-        or name.endswith("_test.py")
+        or _TEST_NAME.search(name) is not None
     )
 
 
