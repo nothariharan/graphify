@@ -10,6 +10,7 @@ projection of ``nodes`` and ``links`` already in graph.json.
 
 from __future__ import annotations
 
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -273,6 +274,69 @@ def _inferred(link: dict) -> bool:
     return link.get("confidence") == "INFERRED" or link.get("relation") == "indirect_call"
 
 
+def _more_sites(
+    index: _Index, root: Path, member: str, confirmed: dict[str, str]
+) -> list[tuple[str, str]]:
+    """Every textual call of ``member`` inside a caller the graph already confirmed.
+
+    The graph keeps one call edge per caller/callee pair, at the first call's
+    line, so a function that calls the target twice shows one site. Only lines
+    whose nearest enclosing symbol is a confirmed caller are added, so a
+    same-named call elsewhere in the file never becomes a caller.
+    """
+    if not member:
+        return []
+    pattern = re.compile(rf"(?<![\w]){re.escape(member)}\s*\(")
+    starts: dict[str, list[tuple[int, str]]] = {}
+    for nid, node in index.nodes.items():
+        path, line = str(node.get("source_file") or ""), _line_no(node)
+        if path and line and _is_symbol(node):
+            starts.setdefault(path, []).append((int(line), nid))
+    files = {str(index.nodes[s].get("source_file") or "") for s in confirmed if s in index.nodes}
+    out: list[tuple[str, str]] = []
+    for path in sorted(f for f in files if f):
+        try:
+            text = (root / path).read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        symbols = sorted(starts.get(path, ()))
+        spans = [
+            (start, _py_end(text, start) if path.endswith(".py") else _next_start(symbols, start, len(text)), nid)
+            for start, nid in symbols if nid in confirmed
+        ]
+        for number, line in enumerate(text, 1):
+            stripped = line.lstrip()
+            if stripped.startswith(("#", "def ", "async def ")) or not pattern.search(line):
+                continue
+            inside = [(start, nid) for start, end, nid in spans if start <= number <= end]
+            if inside:
+                nid = max(inside)[1]
+                out.append((f"{path}:{number}", confirmed[nid] + index.display(nid)))
+    return out
+
+
+def _py_end(text: list[str], start: int) -> int:
+    """Last line of the Python block whose header is on line ``start`` (1-based)."""
+    if not 0 < start <= len(text):
+        return start
+    header = text[start - 1]
+    indent = len(header) - len(header.lstrip())
+    end = start
+    for number in range(start + 1, len(text) + 1):
+        line = text[number - 1]
+        if not line.strip():
+            continue
+        if len(line) - len(line.lstrip()) <= indent and not line.lstrip().startswith((")", "]", "}")):
+            break
+        end = number
+    return end
+
+
+def _next_start(symbols: list[tuple[int, str]], start: int, last: int) -> int:
+    later = [s for s, _ in symbols if s > start]
+    return (min(later) - 1) if later else last
+
+
 def callers_cmd(
     data: dict,
     name: str,
@@ -280,6 +344,7 @@ def callers_cmd(
     files_only: bool = False,
     cap: int = DEFAULT_CAP,
     show_all: bool = False,
+    root: Path | None = None,
 ) -> TerseResult:
     index = _Index(data)
     resolved = _resolve(index, name)
@@ -291,6 +356,7 @@ def callers_cmd(
     targets = set(resolved.ids)
     seen: set[tuple[str, str, str]] = set()
     rows: list[tuple[str, str]] = []
+    confirmed: dict[str, str] = {}
     for target in targets:
         for link in index.incoming.get(target, ()):
             if link.get("relation") not in _CALL_RELATIONS:
@@ -304,9 +370,14 @@ def callers_cmd(
             if key in seen:
                 continue
             seen.add(key)
-            rows.append((location, ("" if not _inferred(link) else "~") + caller))
+            mark = "" if not _inferred(link) else "~"
+            rows.append((location, mark + caller))
+            confirmed.setdefault(src, mark)
     if not rows:
         return TerseResult((f"no call edges for {name} in graph (try: rg -n '{member}\\(')",), EXIT_NOT_FOUND)
+    if root is not None:
+        have = {location for location, _ in rows}
+        rows.extend(r for r in _more_sites(index, root, member, confirmed) if r[0] not in have)
     rows.sort(key=lambda r: (_is_test_file(r[0]), _sort_key(r[0])))
     if files_only:
         paths = sorted(dict.fromkeys(location.rpartition(":")[0] or location for location, _ in rows))
@@ -600,7 +671,8 @@ def run_cli(cmd: str, rest: list[str]) -> None:
     if cmd == "def":
         result = def_cmd(data, target, cap=cap, show_all=show_all)
     elif cmd == "callers":
-        result = callers_cmd(data, target, files_only=files_only, cap=cap, show_all=show_all)
+        root = gp.parent.parent if gp.parent.name == "graphify-out" else Path.cwd()
+        result = callers_cmd(data, target, files_only=files_only, cap=cap, show_all=show_all, root=root)
     elif cmd == "callees":
         result = callees_cmd(data, target, cap=cap, show_all=show_all)
     elif cmd == "outline":

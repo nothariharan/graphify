@@ -268,3 +268,39 @@ def test_long_names_are_not_cut(graph):
     graph["links"].append(_link("t_long", "fn_merge", "calls", "tests/test_models.py", 51))
     result = terse.callers_cmd(graph, "merge_setting", show_all=True)
     assert any(line.endswith("test_" + "x" * 60 + "()") for line in result.lines)
+
+
+def test_callers_lists_every_site_inside_a_confirmed_caller(tmp_path):
+    src = (
+        "def target():\n"            # 1
+        "    pass\n"                 # 2
+        "\n"                         # 3
+        "def outer():\n"             # 4
+        "    target()\n"             # 5
+        "    def inner():\n"         # 6
+        "        return 1\n"         # 7
+        "    # target() in a comment\n"  # 8
+        "    return target(\n"       # 9
+        "    )\n"                    # 10
+        "\n"                         # 11
+        "def bystander():\n"         # 12
+        "    target()\n"             # 13
+    )
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "m.py").write_text(src, encoding="utf-8")
+    graph = {
+        "nodes": [
+            _node("t", "target()", "pkg/m.py", 1, _callable=True),
+            _node("o", "outer()", "pkg/m.py", 4, _callable=True),
+            _node("i", "inner()", "pkg/m.py", 6, _callable=True),
+            _node("b", "bystander()", "pkg/m.py", 12, _callable=True),
+        ],
+        "links": [_link("o", "t", "calls", "pkg/m.py", 5)],
+    }
+    result = terse.callers_cmd(graph, "target", root=tmp_path)
+    assert result.lines[:-1] == (
+        "pkg/m.py:5  calls  outer()",
+        "pkg/m.py:9  calls  outer()",
+    )
+    without_root = terse.callers_cmd(graph, "target")
+    assert without_root.lines[:-1] == ("pkg/m.py:5  calls  outer()",)
