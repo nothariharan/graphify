@@ -333,8 +333,11 @@ def _is_sensitive(path: Path) -> bool:
 def _looks_like_paper(path: Path) -> bool:
     """Heuristic: does this text file read like an academic paper?"""
     try:
-        # Only scan first 3000 chars for speed
-        text = path.read_text(encoding="utf-8", errors="ignore")[:3000]
+        # Only scan first 3000 chars for speed. A text-mode read(3000) yields
+        # exactly read_text()[:3000] (same decoder, same newline translation)
+        # without reading and decoding the rest of the file.
+        with open(path, encoding="utf-8", errors="ignore") as fh:
+            text = fh.read(3000)
         hits = sum(1 for pattern in _PAPER_SIGNALS if pattern.search(text))
         return hits >= _PAPER_SIGNAL_THRESHOLD
     except Exception:
