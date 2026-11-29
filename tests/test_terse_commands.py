@@ -385,3 +385,20 @@ def test_run_cli_depth_and_chain(graph, tmp_path, capsys):
 )
 def test_is_test_file_across_languages(path, expected):
     assert terse._is_test_file(path) is expected
+
+
+def test_snippet_keeps_the_callee_visible_on_a_long_line():
+    code = "decrypted, err := decryptedGrafanaReceivers(amConfig.Receivers, someOtherArgument, notifier.DecryptIntegrationSettings(ctx))"
+    cut = terse._snippet(code, "DecryptIntegrationSettings")
+    assert "DecryptIntegrationSettings" in cut
+    assert cut.startswith("...") and len(cut) <= terse._CODE_MAX
+    assert terse._snippet("short()", "short") == "short()"
+
+
+def test_with_code_centres_each_tree_row_on_its_callee(tmp_path):
+    pad = "x" * 100
+    (tmp_path / "a.py").write_text(f"v = {pad} + target(1)\nw = {pad} + middle(2)\n", encoding="utf-8")
+    rows = ("a.py:1  calls  middle()", "  a.py:2  calls  top()")
+    out = terse.with_code(rows, tmp_path, "target")
+    assert "target(1)" in out[0]
+    assert "middle(2)" in out[1]

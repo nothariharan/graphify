@@ -702,16 +702,45 @@ def tests_cmd(
 _CODE_MAX = 90
 
 
-def with_code(lines: tuple[str, ...], root: Path) -> tuple[str, ...]:
+def _snippet(code: str, needle: str) -> str:
+    """The source line cut to ``_CODE_MAX``, centred on ``needle`` when it would fall off the end."""
+    if len(code) <= _CODE_MAX:
+        return code
+    at = code.find(needle + "(") if needle else -1
+    if at < 0 and needle:
+        at = code.find(needle)
+    if at < 0 or at + len(needle) <= _CODE_MAX - 3:
+        return _truncate(code, _CODE_MAX)
+    begin = max(0, at - 30)
+    piece = code[begin:begin + _CODE_MAX - 6]
+    return "..." + piece + ("..." if begin + _CODE_MAX - 6 < len(code) else "")
+
+
+def _member_of(name: str) -> str:
+    return _bare(name.lstrip("~").split("  ", 1)[0].rpartition(".")[2])
+
+
+def with_code(lines: tuple[str, ...], root: Path, member: str = "") -> tuple[str, ...]:
     """Append the source line to each ``path:line`` row, the way rg -n prints it.
 
     The agent can then answer from the output instead of opening the file.
+    A long line is cut around the callee's name, so the call stays visible:
+    ``member`` for top-level rows, the caller one level up for indented
+    ``callers --depth`` rows, and the right-hand name for ``chain`` rows.
     Rows whose file or line cannot be read are left as they are.
     """
     cache: dict[str, list[str] | None] = {}
+    callers_at: dict[int, str] = {}
     out: list[str] = []
     for row in lines:
-        location = row.lstrip(" ~").split("  ", 1)[0]
+        body = row.lstrip(" ")
+        level = (len(row) - len(body)) // 2
+        needle = callers_at.get(level - 1, member) if level else member
+        if " -> " in body:
+            needle = _member_of(body.split(" -> ")[-1])
+        elif "  calls  " in body:
+            callers_at[level] = _member_of(body.split("  calls  ", 1)[1])
+        location = body.lstrip("~").split("  ", 1)[0]
         path, _, number = location.rpartition(":")
         if not path or not number.isdigit():
             out.append(row)
@@ -726,7 +755,7 @@ def with_code(lines: tuple[str, ...], root: Path) -> tuple[str, ...]:
         if not text or not 0 <= index < len(text):
             out.append(row)
             continue
-        code = _truncate(text[index].strip(), _CODE_MAX)
+        code = _snippet(text[index].strip(), needle)
         out.append(f"{row}  | {code}" if code else row)
     return tuple(out)
 
@@ -841,7 +870,7 @@ def run_cli(cmd: str, rest: list[str]) -> None:
 
     lines = result.lines
     if cmd in ("def", "callers", "callees", "chain") and not result.exit_code and not files_only:
-        lines = with_code(lines, root)
+        lines = with_code(lines, root, _bare(target.rpartition(":")[2].rpartition(".")[2]))
     for line in lines:
         print(line)
     if result.exit_code:
