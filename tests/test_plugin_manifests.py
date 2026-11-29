@@ -50,9 +50,12 @@ def test_plugin_hooks_json_matches_expected_matchers_and_version():
     assert pre_matchers["Read|Glob"]["timeout"] == 10
 
     session_matchers = {entry["matcher"]: entry["hooks"][0] for entry in hooks["SessionStart"]}
-    assert set(session_matchers) == {"compact"}
+    assert set(session_matchers) == {"compact", "startup|resume|clear"}
     assert session_matchers["compact"]["command"] == f"uvx --from {expected_pkg} graphify hook-guard compact"
     assert session_matchers["compact"]["timeout"] == 10
+    start = session_matchers["startup|resume|clear"]
+    assert start["command"] == f"uvx --from {expected_pkg} graphify hook-guard start"
+    assert start["timeout"] == 10
 
 
 def test_bundled_plugin_skills_match_packaged_claude_skill():

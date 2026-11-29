@@ -605,14 +605,21 @@ def _claude_pretooluse_hooks(strict: bool = False, project: bool = False) -> "li
          "hooks": [{"type": "command", "command": read_cmd, "timeout": 10}]},
     ]
 def _claude_sessionstart_hooks(project: bool = False) -> "list[dict]":
-    """graphify's Claude Code SessionStart hook: matcher "compact" only.
+    """graphify's Claude Code SessionStart hooks.
 
-    Claude Code fires SessionStart with source "compact" after an auto or manual
-    compaction, keeping the session id. The model has lost the earlier nudges by
-    then, but their per-session budget is spent, so `hook-guard compact` resets
-    it (and the strict-mode deny marker) and restates the graph in one line.
-    Same command form and timeout as _claude_pretooluse_hooks; the command
-    carries "hook-guard", so the install/uninstall filters recognise it.
+    Matcher "compact": Claude Code fires SessionStart with source "compact" after
+    an auto or manual compaction, keeping the session id. The model has lost the
+    earlier nudges by then, but their per-session budget is spent, so
+    `hook-guard compact` resets it (and the strict-mode deny marker) and restates
+    the graph in one line.
+
+    Matcher "startup|resume|clear": `hook-guard start` tells the agent, before its
+    first tool call, that a small corpus is cheaper to grep and read directly,
+    overriding the always-on "query the graph first" rule. It prints nothing for
+    a large corpus.
+
+    Same command form and timeout as _claude_pretooluse_hooks; the commands
+    carry "hook-guard", so the install/uninstall filters recognise them.
     """
     exe = _resolve_graphify_exe(project=project)
     if " " in exe and not exe.startswith('"'):
@@ -620,6 +627,8 @@ def _claude_sessionstart_hooks(project: bool = False) -> "list[dict]":
     return [
         {"matcher": "compact",
          "hooks": [{"type": "command", "command": f"{exe} hook-guard compact", "timeout": 10}]},
+        {"matcher": "startup|resume|clear",
+         "hooks": [{"type": "command", "command": f"{exe} hook-guard start", "timeout": 10}]},
     ]
 # Tokens that only ever appear in a command graphify itself writes: its
 # `hook-guard <search|read|gemini>` and `hook-check` subcommands. Legacy

@@ -1265,8 +1265,8 @@ def _query_stamp_fresh() -> bool:
 _SMALL_CORPUS_TOKENS_DEFAULT = 50_000
 _SMALL_CORPUS_NOTE = (
     'graphify: this project is small (~{tokens} tokens of indexed text), so grep and '
-    'direct reads cost fewer tokens here than `graphify query`. Search and read '
-    'files directly; the graph is for questions that cross many files.'
+    'direct reads cost fewer tokens here than `graphify query`, and the rule to '
+    'query the graph before searching does not apply. Search and read files directly.'
 )
 _BYTES_PER_TOKEN = 4
 # A manifest entry is ~180 bytes, so this caps the parse near 1,000 files, far
@@ -1726,6 +1726,9 @@ def _run_hook_guard(kind: str, strict: bool = False) -> None:
     was given at install. It keeps the reminder's per-session budget, and the
     size check runs only when there is a reminder to replace.
     """
+    if kind == "start":
+        _session_start_note()
+        return
     real_stdout = sys.stdout
     buf = io.StringIO()
     sys.stdout = buf
@@ -1746,6 +1749,27 @@ def _run_hook_guard(kind: str, strict: bool = False) -> None:
     event = "SessionStart" if kind == "compact" else "PreToolUse"
     payload = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": note}}
     sys.stdout.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+
+
+def _session_start_note() -> None:
+    """SessionStart (startup/resume/clear): give a small corpus the note up front.
+
+    The always-on rule asks for `graphify query` before the first search, which
+    runs before any PreToolUse reminder could say the project is small. Silent
+    for a large corpus or no graph, so nothing changes there. Fails open.
+    """
+    from graphify.paths import out_path
+    try:
+        if not out_path("graph.json").is_file():
+            return
+        tokens = _small_corpus_size()
+        if tokens is None:
+            return
+        note = _SMALL_CORPUS_NOTE.format(tokens=f"{round(tokens, -3):,}")
+        payload = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": note}}
+        sys.stdout.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+    except Exception:
+        pass
 
 
 def _hook_guard_reminder(kind: str, strict: bool = False) -> None:

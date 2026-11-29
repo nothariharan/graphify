@@ -59,7 +59,7 @@ def test_small_corpus_gets_the_note(kind, payload, tmp_path, monkeypatch):
     note = _note(_guard(kind, payload, monkeypatch))
     assert "~2,000 tokens" in note
     assert "directly" in note
-    assert "graphify query`." in note
+    assert "does not apply" in note
 
 
 def test_note_keeps_the_reminder_budget(tmp_path, monkeypatch):
@@ -143,3 +143,28 @@ def test_gemini_still_allows_on_small_corpus(tmp_path, monkeypatch):
     out = json.loads(_guard("gemini", {}, monkeypatch))
     assert out["decision"] == "allow"
     assert "directly" in out["additionalContext"]
+
+
+START = {"hook_event_name": "SessionStart", "source": "startup", "session_id": "s"}
+
+
+def test_session_start_gives_small_corpus_the_note(tmp_path, monkeypatch):
+    _project(tmp_path, monkeypatch, {"a.py": 4_000})
+    assert "does not apply" in _note(_guard("start", START, monkeypatch), "SessionStart")
+
+
+def test_session_start_is_silent_on_large_corpus(tmp_path, monkeypatch):
+    _project(tmp_path, monkeypatch, {"a.py": 300_000})
+    assert _guard("start", START, monkeypatch) == ""
+
+
+def test_session_start_is_silent_without_a_graph(tmp_path, monkeypatch):
+    _project(tmp_path, monkeypatch, {"a.py": 4_000})
+    (tmp_path / "graphify-out" / "graph.json").unlink()
+    assert _guard("start", START, monkeypatch) == ""
+
+
+def test_session_start_is_silent_when_bypass_is_off(tmp_path, monkeypatch):
+    _project(tmp_path, monkeypatch, {"a.py": 4_000})
+    monkeypatch.setenv("GRAPHIFY_SMALL_CORPUS_TOKENS", "0")
+    assert _guard("start", START, monkeypatch) == ""

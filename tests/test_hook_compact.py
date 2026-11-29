@@ -239,18 +239,19 @@ def test_install_adds_one_compact_session_start_hook(tmp_path):
     install_mod._install_claude_hook(tmp_path)
     install_mod._install_claude_hook(tmp_path)  # re-install must not duplicate
     groups = _settings(tmp_path)["hooks"]["SessionStart"]
-    ours = _ours(groups)
-    assert len(ours) == 1
-    assert ours[0]["matcher"] == "compact"
-    (entry,) = ours[0]["hooks"]
-    assert entry["type"] == "command" and entry["command"].endswith("hook-guard compact")
-    assert 0 < entry["timeout"] <= 30
+    ours = {g["matcher"]: g for g in _ours(groups)}
+    assert len(_ours(groups)) == 2
+    assert set(ours) == {"compact", "startup|resume|clear"}
+    for matcher, kind in (("compact", "compact"), ("startup|resume|clear", "start")):
+        (entry,) = ours[matcher]["hooks"]
+        assert entry["type"] == "command" and entry["command"].endswith(f"hook-guard {kind}")
+        assert 0 < entry["timeout"] <= 30
 
 
 def test_project_install_uses_the_bare_command(tmp_path):
     install_mod._install_claude_hook(tmp_path, project=True)
-    (group,) = _ours(_settings(tmp_path)["hooks"]["SessionStart"])
-    assert group["hooks"][0]["command"] == "graphify hook-guard compact"
+    commands = {g["hooks"][0]["command"] for g in _ours(_settings(tmp_path)["hooks"]["SessionStart"])}
+    assert commands == {"graphify hook-guard compact", "graphify hook-guard start"}
 
 
 def test_install_and_uninstall_keep_the_users_session_start_hooks(tmp_path):
@@ -263,7 +264,7 @@ def test_install_and_uninstall_keep_the_users_session_start_hooks(tmp_path):
     install_mod._install_claude_hook(tmp_path)
     groups = _settings(tmp_path)["hooks"]["SessionStart"]
     assert groups[:2] == [user_group, shared]
-    assert len(_ours(groups)) == 1
+    assert len(_ours(groups)) == 2
 
     install_mod._uninstall_claude_hook(tmp_path)
     hooks = _settings(tmp_path)["hooks"]
