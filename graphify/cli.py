@@ -2419,7 +2419,7 @@ def dispatch_command(cmd: str) -> None:
             sys.exit(EXIT_AMBIGUOUS)
         if _result == _QUERY_NO_MATCH or _result.startswith("No unique node match for --seed:"):
             sys.exit(EXIT_NOT_FOUND)
-    elif cmd in {"def", "callers", "callees", "outline", "importers", "tests"}:
+    elif cmd in {"def", "callers", "callees", "chain", "outline", "importers", "tests"}:
         # Terse projections over graph.json: one result per line, capped, with
         # 0 = match / 3 = ambiguous / 4 = no match (same convention as query).
         from graphify.terse import run_cli as terse_cli

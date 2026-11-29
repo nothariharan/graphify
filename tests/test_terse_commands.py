@@ -316,3 +316,54 @@ def test_with_code_appends_the_source_line(tmp_path):
         "missing.py:3  calls  x()",
         "# trailer",
     )
+
+
+def _deep(graph):
+    graph["nodes"].append(_node("fn_top", "top()", "pkg/cli.py", 5, _callable=True))
+    graph["nodes"].append(_node("t_top", "test_top()", "tests/test_cli.py", 3, _callable=True))
+    graph["links"].append(_link("fn_top", "fn_consumer", "calls", "pkg/cli.py", 6))
+    graph["links"].append(_link("t_top", "fn_consumer", "calls", "tests/test_cli.py", 4))
+    return graph
+
+
+def test_callers_depth_indents_each_hop_and_folds_tests(graph):
+    result = terse.callers_cmd(_deep(graph), "mount", depth=3)
+    assert result.lines == (
+        "pkg/api.py:20  calls  consume()",
+        "  pkg/cli.py:6  calls  top()",
+        "  tests/test_cli.py:4  1 test caller(s)",
+        "tests/test_models.py:4  calls  test_mount()",
+        "# 3 hops of graph call edges, indented per hop; tests are not expanded",
+    )
+
+
+def test_callers_depth_one_is_the_flat_listing(graph):
+    assert terse.callers_cmd(graph, "mount", depth=1) == terse.callers_cmd(graph, "mount")
+
+
+def test_chain_prints_one_hop_per_line(graph):
+    result = terse.chain_cmd(_deep(graph), "top", "prepare_request")
+    assert result.lines == (
+        "pkg/cli.py:6  top() -> consume()",
+        "pkg/api.py:20  consume() -> Session.mount()",
+        "pkg/models.py:14  Session.mount() -> prepare_request()",
+    )
+
+
+def test_chain_follows_call_direction_only(graph):
+    result = terse.chain_cmd(_deep(graph), "prepare_request", "top")
+    assert result.exit_code == terse.EXIT_NOT_FOUND
+
+
+def test_chain_refuses_an_ambiguous_start(graph):
+    result = terse.chain_cmd(_two_sends(graph), "send", "merge_setting")
+    assert result.exit_code == terse.EXIT_AMBIGUOUS
+
+
+def test_run_cli_depth_and_chain(graph, tmp_path, capsys):
+    path = tmp_path / "graph.json"
+    path.write_text(json.dumps(_deep(graph)), encoding="utf-8")
+    terse.run_cli("callers", ["mount", "--depth", "2", "--graph", str(path)])
+    assert "  pkg/cli.py:6  calls  top()" in capsys.readouterr().out.splitlines()
+    terse.run_cli("chain", ["top", "prepare_request", "--graph", str(path)])
+    assert capsys.readouterr().out.splitlines()[0] == "pkg/cli.py:6  top() -> consume()"

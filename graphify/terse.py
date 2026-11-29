@@ -218,7 +218,7 @@ def _ambiguous(index: _Index, name: str, resolved: _Resolved) -> TerseResult | N
     lines = sorted(dict.fromkeys(_fmt_node(index, n) for n in resolved.ids), key=_sort_key)
     if len(lines) < 2:
         return None
-    member = _bare(name.rpartition(".")[2])
+    member = _bare(name.rpartition(":")[2].rpartition(".")[2])
     head = f"ambiguous '{name}': {len(lines)} definitions; pick one as Class.{member} or FILE:{member}"
     return TerseResult((head, *_cap(lines, 8, False)), EXIT_AMBIGUOUS)
 
@@ -337,6 +337,76 @@ def _next_start(symbols: list[tuple[int, str]], start: int, last: int) -> int:
     return (min(later) - 1) if later else last
 
 
+def _direct_callers(
+    index: _Index, targets: set[str], member: str, root: Path | None
+) -> list[tuple[str, str, str]]:
+    """(location, marked caller, caller id) for each call edge into ``targets``."""
+    seen: set[tuple[str, str, str]] = set()
+    rows: list[tuple[str, str, str]] = []
+    confirmed: dict[str, str] = {}
+    for target in targets:
+        for link in index.incoming.get(target, ()):
+            if link.get("relation") not in _CALL_RELATIONS:
+                continue
+            src = str(link.get("source") or "")
+            if not src or src in targets:
+                continue
+            location = _site(index, link, src)
+            caller = index.display(src) if src in index.nodes else src
+            key = (location, caller, str(link.get("relation")))
+            if key in seen:
+                continue
+            seen.add(key)
+            mark = "" if not _inferred(link) else "~"
+            rows.append((location, mark + caller, src))
+            confirmed.setdefault(src, mark)
+    if rows and root is not None:
+        have = {location for location, _, _ in rows}
+        by_label = {mark + index.display(nid): nid for nid, mark in confirmed.items()}
+        rows.extend(
+            (loc, label, by_label.get(label, ""))
+            for loc, label in _more_sites(index, root, member, confirmed)
+            if loc not in have
+        )
+    rows.sort(key=lambda r: (_is_test_file(r[0]), _sort_key(r[0])))
+    return rows
+
+
+def _caller_tree(
+    index: _Index, targets: set[str], member: str, root: Path | None, depth: int
+) -> list[str]:
+    """Callers, then their callers, indented one level per hop.
+
+    Each caller is expanded once; test functions are leaves, since every
+    test eventually reaches the CLI entry point and would swamp the tree.
+    """
+    lines: list[str] = []
+    expanded: set[str] = set(targets)
+
+    def walk(ids: set[str], name: str, level: int) -> None:
+        rows = _direct_callers(index, ids, name, root)
+        tests: dict[str, list[str]] = {}
+        for location, _, _ in rows:
+            if level and _is_test_file(location):
+                path, _, number = location.rpartition(":")
+                tests.setdefault(path or location, []).append(number)
+        for location, caller, src in rows:
+            if level and _is_test_file(location):
+                continue
+            again = src in expanded
+            note = "  (above)" if again and level else ""
+            lines.append(f"{'  ' * level}{location}  calls  {caller}{note}")
+            if again or not src or level + 1 >= depth or _is_test_file(location):
+                continue
+            expanded.add(src)
+            walk({src}, _bare(index.label(src)), level + 1)
+        for path, numbers in tests.items():
+            lines.append(f"{'  ' * level}{path}:{','.join(numbers)}  {len(numbers)} test caller(s)")
+
+    walk(targets, member, 0)
+    return lines
+
+
 def callers_cmd(
     data: dict,
     name: str,
@@ -345,6 +415,7 @@ def callers_cmd(
     cap: int = DEFAULT_CAP,
     show_all: bool = False,
     root: Path | None = None,
+    depth: int = 1,
 ) -> TerseResult:
     index = _Index(data)
     resolved = _resolve(index, name)
@@ -354,37 +425,72 @@ def callers_cmd(
     if (refusal := _ambiguous(index, name, resolved)) is not None:
         return refusal
     targets = set(resolved.ids)
-    seen: set[tuple[str, str, str]] = set()
-    rows: list[tuple[str, str]] = []
-    confirmed: dict[str, str] = {}
-    for target in targets:
-        for link in index.incoming.get(target, ()):
-            if link.get("relation") not in _CALL_RELATIONS:
-                continue
-            src = str(link.get("source") or "")
-            if not src or src == target:
-                continue
-            location = _site(index, link, src)
-            caller = index.display(src) if src in index.nodes else src
-            key = (location, caller, str(link.get("relation")))
-            if key in seen:
-                continue
-            seen.add(key)
-            mark = "" if not _inferred(link) else "~"
-            rows.append((location, mark + caller))
-            confirmed.setdefault(src, mark)
+    if depth > 1 and not files_only:
+        lines = _caller_tree(index, targets, member, root, depth)
+        if not lines:
+            return TerseResult((f"no call edges for {name} in graph (try: rg -n '{member}\\(')",), EXIT_NOT_FOUND)
+        trailer = f"# {depth} hops of graph call edges, indented per hop; tests are not expanded"
+        return TerseResult((*_cap(lines, max(cap, 40), show_all), trailer))
+    rows = _direct_callers(index, targets, member, root)
     if not rows:
         return TerseResult((f"no call edges for {name} in graph (try: rg -n '{member}\\(')",), EXIT_NOT_FOUND)
-    if root is not None:
-        have = {location for location, _ in rows}
-        rows.extend(r for r in _more_sites(index, root, member, confirmed) if r[0] not in have)
-    rows.sort(key=lambda r: (_is_test_file(r[0]), _sort_key(r[0])))
     if files_only:
-        paths = sorted(dict.fromkeys(location.rpartition(":")[0] or location for location, _ in rows))
+        paths = sorted(dict.fromkeys(location.rpartition(":")[0] or location for location, _, _ in rows))
         return TerseResult(_cap(paths, cap, show_all))
-    lines = [f"{loc}  calls  {caller}" for loc, caller in rows]
+    lines = [f"{loc}  calls  {caller}" for loc, caller, _ in rows]
     trailer = f"# graph call edges; for dynamic calls also: rg -n '{member}\\('"
     return TerseResult((*_cap(lines, cap, show_all), trailer))
+
+
+def chain_cmd(data: dict, source: str, target: str) -> TerseResult:
+    """Shortest caller -> callee path along call edges, one hop per line."""
+    index = _Index(data)
+    ends: list[set[str]] = []
+    for name in (source, target):
+        resolved = _resolve(index, name)
+        if not resolved.ids or resolved.tier == "fuzzy":
+            return _no_match(name, f"graphify def {name}")
+        if name == source and (refusal := _ambiguous(index, name, resolved)) is not None:
+            return refusal
+        ends.append(set(resolved.ids))
+    starts, goals = ends
+    frontier = list(starts)
+    back: dict[str, tuple[str, dict]] = {}
+    seen = set(starts)
+    found = ""
+    while frontier and not found:
+        nxt: list[str] = []
+        for nid in frontier:
+            for kid in [nid, *index.children(nid)]:
+                for link in index.outgoing.get(kid, ()):
+                    if link.get("relation") not in _CALL_RELATIONS:
+                        continue
+                    tgt = str(link.get("target") or "")
+                    if not tgt or tgt in seen:
+                        continue
+                    seen.add(tgt)
+                    back[tgt] = (nid, link)
+                    if tgt in goals:
+                        found = tgt
+                        break
+                    nxt.append(tgt)
+                if found:
+                    break
+            if found:
+                break
+        frontier = nxt
+    if not found:
+        return TerseResult(
+            (f"no call path from {source} to {target} in graph (try: graphify callers {target} --depth 3)",),
+            EXIT_NOT_FOUND,
+        )
+    hops: list[str] = []
+    node = found
+    while node in back:
+        parent, link = back[node]
+        hops.append(f"{_site(index, link, parent)}  {index.display(parent)} -> {index.display(node)}")
+        node = parent
+    return TerseResult(tuple(reversed(hops)))
 
 
 def callees_cmd(
@@ -602,7 +708,7 @@ def with_code(lines: tuple[str, ...], root: Path) -> tuple[str, ...]:
     cache: dict[str, list[str] | None] = {}
     out: list[str] = []
     for row in lines:
-        location = row.lstrip("~").split("  ", 1)[0]
+        location = row.lstrip(" ~").split("  ", 1)[0]
         path, _, number = location.rpartition(":")
         if not path or not number.isdigit():
             out.append(row)
@@ -624,7 +730,8 @@ def with_code(lines: tuple[str, ...], root: Path) -> tuple[str, ...]:
 
 _USAGE = {
     "def": "Usage: graphify def NAME [--graph path] [--limit N] [--all]",
-    "callers": "Usage: graphify callers NAME [-l|--files] [--graph path] [--limit N] [--all]",
+    "callers": "Usage: graphify callers NAME [--depth N] [-l|--files] [--graph path] [--limit N] [--all]",
+    "chain": "Usage: graphify chain FROM TO [--graph path]",
     "callees": "Usage: graphify callees NAME [--graph path] [--limit N] [--all]",
     "outline": "Usage: graphify outline FILE [--graph path]",
     "importers": "Usage: graphify importers TARGET [--graph path] [--limit N] [--all]",
@@ -632,8 +739,10 @@ _USAGE = {
 }
 
 
-def _parse(rest: list[str], *, files_flag: bool = False) -> tuple[str, str, bool, int, bool]:
+def _parse(rest: list[str], *, files_flag: bool = False) -> tuple[str, str, bool, int, bool, int, str]:
     target = ""
+    second = ""
+    depth = 1
     graph = ""
     show_all = False
     files_only = False
@@ -659,6 +768,12 @@ def _parse(rest: list[str], *, files_flag: bool = False) -> tuple[str, str, bool
             except ValueError:
                 raise SystemExit(f"error: --limit needs an integer, got {arg!r}") from None
             i += 1
+        elif files_flag and (arg == "--depth" or arg.startswith("--depth=")):
+            value = arg.split("=", 1)[1] if "=" in arg else (rest[i + 1] if i + 1 < len(rest) else "")
+            if not value.isdigit():
+                raise SystemExit(f"error: --depth needs an integer, got {value!r}")
+            depth = min(5, max(1, int(value)))
+            i += 1 if "=" in arg else 2
         elif arg == "--all":
             show_all = True
             i += 1
@@ -670,9 +785,12 @@ def _parse(rest: list[str], *, files_flag: bool = False) -> tuple[str, str, bool
         elif not target:
             target = arg
             i += 1
+        elif not second:
+            second = arg
+            i += 1
         else:
             raise SystemExit(f"error: unexpected argument {arg!r}")
-    return target, graph, show_all, cap, files_only
+    return target, graph, show_all, cap, files_only, depth, second
 
 
 def run_cli(cmd: str, rest: list[str]) -> None:
@@ -680,8 +798,8 @@ def run_cli(cmd: str, rest: list[str]) -> None:
     if not rest or rest[0] in ("-h", "--help"):
         print(_USAGE[cmd], file=sys.stderr)
         raise SystemExit(1 if not rest else 0)
-    target, graph, show_all, cap, files_only = _parse(rest, files_flag=cmd == "callers")
-    if not target:
+    target, graph, show_all, cap, files_only, depth, second = _parse(rest, files_flag=cmd == "callers")
+    if not target or bool(second) != (cmd == "chain"):
         print(_USAGE[cmd], file=sys.stderr)
         raise SystemExit(1)
     from graphify.paths import out_path, read_graph_json
@@ -704,7 +822,11 @@ def run_cli(cmd: str, rest: list[str]) -> None:
     if cmd == "def":
         result = def_cmd(data, target, cap=cap, show_all=show_all)
     elif cmd == "callers":
-        result = callers_cmd(data, target, files_only=files_only, cap=cap, show_all=show_all, root=root)
+        result = callers_cmd(
+            data, target, files_only=files_only, cap=cap, show_all=show_all, root=root, depth=depth
+        )
+    elif cmd == "chain":
+        result = chain_cmd(data, target, second)
     elif cmd == "callees":
         result = callees_cmd(data, target, cap=cap, show_all=show_all)
     elif cmd == "outline":
@@ -715,7 +837,7 @@ def run_cli(cmd: str, rest: list[str]) -> None:
         result = tests_cmd(data, target, cap=cap, show_all=show_all)
 
     lines = result.lines
-    if cmd in ("def", "callers", "callees") and not result.exit_code and not files_only:
+    if cmd in ("def", "callers", "callees", "chain") and not result.exit_code and not files_only:
         lines = with_code(lines, root)
     for line in lines:
         print(line)
