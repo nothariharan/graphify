@@ -1419,6 +1419,18 @@ def _is_when_to_build_guidance_line(line: str) -> bool:
     }
 
 
+def _is_small_corpus_question_line(line: str) -> bool:
+    """Whether a line is the Step 2 small-corpus question.
+
+    When detect reports ``needs_graph`` false and the corpus has non-code files,
+    the agent asks before a semantic build: full build, code-only build, or stop.
+    The bullet is added whole; no existing line changes.
+    """
+    return line.strip().startswith(
+        "- If `needs_graph` is false and the corpus has document, paper, image or video files:"
+    )
+
+
 def _is_hub_bypass_check_fix_line(line: str) -> bool:
     """Whether a line is the aider/devin hub bypass check paragraph (#4426).
 
@@ -1504,6 +1516,7 @@ _SANCTIONED_MONOLITH_DIFFS = (
     _is_update_detect_populate_fix_line,
     _is_skip_steps_clarification_line,
     _is_when_to_build_guidance_line,
+    _is_small_corpus_question_line,
     _is_hub_bypass_check_fix_line,
     _is_get_section_tool_line,
 )

@@ -149,6 +149,7 @@ Omit any category with 0 files from the summary.
 Then act on it:
 - If `total_files` is 0: stop with "No supported files found in [path]."
 - If `skipped_sensitive` is non-empty: report the count and list the skipped file names, so a wrongly-flagged source or doc is visible and can be renamed or moved (#2106).
+- If `needs_graph` is false and the corpus has document, paper, image or video files: show the warning, then say that a corpus this size fits in one context window, so reading it directly usually costs fewer tokens than a semantic build, and that `graphify update <path>` builds the code-only graph with no LLM calls. Ask whether to run the full build, the code-only build, or stop, and wait for the answer. Skip the question when the user already asked for a full build. Code files alone never need it: they are extracted locally.
 - If `total_words` > 2,000,000 OR `total_files` > 500: show the warning. Then compute the top 5 first-level subdirectories by file count:
   - Read `scan_root` from the detect JSON (always an absolute path to the resolved INPUT_PATH).
   - Concatenate all file lists across all types (`code`, `document`, `paper`, `image`, `video`).
