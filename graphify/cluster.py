@@ -203,7 +203,31 @@ def _native_leiden(stable: nx.Graph, resolution: float) -> dict[str, int] | None
     return partition
 
 
-def _partition(G: nx.Graph, resolution: float = 1.0) -> dict[str, int]:
+def _induced_rows(G: nx.Graph, nodes) -> "tuple[list, list] | None":
+    """Nodes and edge rows of ``G.subgraph(nodes)``, read straight off ``G._adj``.
+
+    The same nodes and the same (u, v, attrs) edges a subgraph view yields, each
+    edge once, but without the view's per-neighbour filter calls. Edge
+    orientation and order may differ from the view's; _partition sorts both
+    away. Only for a plain undirected simple graph; None otherwise.
+    """
+    if G.is_directed() or G.is_multigraph():
+        return None
+    adj = G._adj
+    keep = {n for n in nodes if n in adj}
+    rows = []
+    done: set = set()
+    for u in keep:
+        for v, attrs in adj[u].items():
+            if v in keep and v not in done:
+                rows.append((u, v, attrs))
+        done.add(u)
+    return list(keep), rows
+
+
+def _partition(
+    G: nx.Graph, resolution: float = 1.0, nodes=None, _induced=None
+) -> dict[str, int]:
     """Run community detection. Returns {node_id: community_id}.
 
     Tries Leiden (graspologic_native directly, then graspologic) first — best
@@ -216,8 +240,18 @@ def _partition(G: nx.Graph, resolution: float = 1.0) -> dict[str, int]:
     Output from graspologic is suppressed to prevent ANSI escape codes
     from corrupting terminal scroll buffers on Windows PowerShell 5.1.
     """
+    # ``nodes``: partition G.subgraph(nodes) without building the view.
+    induced = _induced
+    if induced is None and nodes is not None:
+        induced = _induced_rows(G, nodes)
+    if induced is None:
+        if nodes is not None:
+            G = G.subgraph(nodes)
+        node_list, all_rows = list(G.nodes()), G.edges(data=True)
+    else:
+        node_list, all_rows = induced
     stable = nx.Graph()
-    stable.add_nodes_from(sorted(G.nodes(), key=str))
+    stable.add_nodes_from(sorted(node_list, key=str))
     # Canonicalise the endpoint pair before sorting. On an undirected graph the
     # (u, v) orientation each edge is yielded with comes from adjacency
     # iteration, which follows CPython's per-process string-hash order - so the
@@ -230,7 +264,7 @@ def _partition(G: nx.Graph, resolution: float = 1.0) -> dict[str, int]:
     # under PYTHONHASHSEED=1 and 69 under =2. Sorting the pair itself removes
     # the dependency; for nx.Graph the orientation carries no meaning anyway.
     edge_rows = sorted(
-        G.edges(data=True),
+        all_rows,
         key=lambda row: (
             *sorted((str(row[0]), str(row[1]))),
             # Tie-break only. On a non-multigraph nx.Graph the unordered endpoint
@@ -245,7 +279,7 @@ def _partition(G: nx.Graph, resolution: float = 1.0) -> dict[str, int]:
     )
     for src, tgt, attrs in edge_rows:
         stable.add_edge(src, tgt, **attrs)
-    del edge_rows  # `stable` holds the edges now
+    del edge_rows, all_rows  # `stable` holds the edges now
 
     native_result = _native_leiden(stable, resolution)
     if native_result is not None:
@@ -461,11 +495,9 @@ def cluster(
         if stranded:
             _stranded = set(stranded)
             connected_nodes = [n for n in connected_nodes if n not in _stranded]
-    connected = G.subgraph(connected_nodes)
-
     raw: dict[int, list[str]] = {}
-    if connected.number_of_nodes() > 0:
-        partition = _partition(connected, resolution=resolution)
+    if connected_nodes:
+        partition = _partition(G, resolution=resolution, nodes=connected_nodes)
         for node, cid in partition.items():
             raw.setdefault(cid, []).append(node)
 
@@ -547,12 +579,16 @@ def cluster(
 
 def _split_community(G: nx.Graph, nodes: list[str]) -> list[list[str]]:
     """Run a second Leiden pass on a community subgraph to split it further."""
-    subgraph = G.subgraph(nodes)
-    if subgraph.number_of_edges() == 0:
+    induced = _induced_rows(G, nodes)
+    if induced is None:
+        has_edges = G.subgraph(nodes).number_of_edges() > 0
+    else:
+        has_edges = bool(induced[1])
+    if not has_edges:
         # No edges - split into individual nodes
         return [[n] for n in sorted(nodes)]
     try:
-        sub_partition = _partition(subgraph)
+        sub_partition = _partition(G, nodes=nodes, _induced=induced)
         sub_communities: dict[int, list[str]] = {}
         for node, cid in sub_partition.items():
             sub_communities.setdefault(cid, []).append(node)
@@ -568,6 +604,19 @@ def cohesion_score(G: nx.Graph, community_nodes: list[str]) -> float:
     n = len(community_nodes)
     if n <= 1:
         return 1.0
+    if not (G.is_multigraph() or G.is_directed()):
+        # The count below without building a subgraph view: each distinct
+        # non-loop pair inside the community once (both directions seen, so
+        # halve). Same number as number_of_edges() - number_of_selfloops().
+        adj = G._adj
+        members = {u for u in community_nodes if u in adj}
+        twice = 0
+        for u in members:
+            for v in adj[u]:
+                if v != u and v in members:
+                    twice += 1
+        possible = n * (n - 1) / 2
+        return min(1.0, (twice // 2) / possible) if possible > 0 else 0.0
     subgraph = G.subgraph(community_nodes)
     # Exclude self-loops (#3558). ``build_from_json`` deliberately keeps recursive
     # ``calls`` self-edges ("real program structure rather than
