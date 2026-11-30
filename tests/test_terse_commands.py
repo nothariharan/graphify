@@ -298,12 +298,82 @@ def test_callers_lists_every_site_inside_a_confirmed_caller(tmp_path):
         "links": [_link("o", "t", "calls", "pkg/m.py", 5)],
     }
     result = terse.callers_cmd(graph, "target", root=tmp_path)
-    assert result.lines[:-1] == (
+    assert result.lines[:2] == (
         "pkg/m.py:5  calls  outer()",
         "pkg/m.py:9  calls  outer()",
     )
+    assert result.lines[-1] == "pkg/m.py:13  text  target("
     without_root = terse.callers_cmd(graph, "target")
     assert without_root.lines[:-1] == ("pkg/m.py:5  calls  outer()",)
+
+
+def _xcheck_repo(tmp_path):
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "tests").mkdir()
+    files = {
+        "pkg/a.py": ["def target():", "    pass", "", "def caller():", "    target()"],
+        "pkg/b.py": ["def target():", "    pass", "", "def other():", "    target()"],
+        "pkg/c.ts": ["target(1)"],
+        "tests/test_a.py": ["def test_x():", "    target()"],
+    }
+    for name, lines in files.items():
+        (tmp_path / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return {
+        "nodes": [
+            _node("t", "target()", "pkg/a.py", 1, _callable=True),
+            _node("c", "caller()", "pkg/a.py", 4, _callable=True),
+            _node("t2", "target()", "pkg/b.py", 1, _callable=True),
+            _node("o", "other()", "pkg/b.py", 4, _callable=True),
+            _node("x", "test_x()", "tests/test_a.py", 1, _callable=True),
+            _node("ts", "c.ts", "pkg/c.ts", 1),
+        ],
+        "links": [
+            _link("c", "t", "calls", "pkg/a.py", 5),
+            _link("o", "t2", "calls", "pkg/b.py", 5),
+        ],
+    }
+
+
+@pytest.mark.parametrize("use_rg", [False, True])
+def test_callers_text_check_skips_other_definitions_and_languages(tmp_path, monkeypatch, use_rg):
+    """A call the graph resolves to another same-named function, a call in a
+    file of another language, and a test call are not reported as misses."""
+    if use_rg and terse.shutil.which("rg") is None:
+        pytest.skip("rg not on PATH")
+    if not use_rg:
+        monkeypatch.setattr(terse.shutil, "which", lambda _: None)
+    graph = _xcheck_repo(tmp_path)
+    result = terse.callers_cmd(graph, "pkg/a.py:target", root=tmp_path)
+    assert result.lines[0] == "pkg/a.py:5  calls  caller()"
+    assert result.lines[-1] == (
+        "# rg agrees: no other target( call outside tests (1 more in test files), so no grep is needed"
+    )
+
+
+def test_callers_text_check_lists_a_call_the_graph_missed(tmp_path, monkeypatch):
+    monkeypatch.setattr(terse.shutil, "which", lambda _: None)
+    graph = _xcheck_repo(tmp_path)
+    graph["links"] = graph["links"][:1]
+    result = terse.callers_cmd(graph, "pkg/a.py:target", root=tmp_path)
+    assert result.lines[-1] == "pkg/b.py:5  text  target("
+    assert result.lines[-2].startswith("# rg finds 1 call(s) outside tests with no graph edge")
+
+
+def test_callers_tree_text_check_covers_every_expanded_name(graph, tmp_path, monkeypatch):
+    """The tree's text check scans for every name it expanded, not only the target."""
+    monkeypatch.setattr(terse.shutil, "which", lambda _: None)
+    for name, body in {"pkg/api.py": "", "pkg/cli.py": "", "pkg/late.py": "x = consume()"}.items():
+        (tmp_path / name).parent.mkdir(exist_ok=True)
+        (tmp_path / name).write_text(body + chr(10), encoding="utf-8")
+    deep = _deep(graph)
+    deep["nodes"].append(_node("f_late", "late.py", "pkg/late.py", 1))
+    result = terse.callers_cmd(deep, "mount", depth=3, root=tmp_path)
+    assert result.lines[-1] == "pkg/late.py:1  text  consume("
+
+
+@pytest.mark.parametrize("location", ["pkg/a_test.go:12", "web/x.test.ts:3", "tests/t.py:4,9"])
+def test_is_test_file_accepts_a_location(location):
+    assert terse._is_test_file(location)
 
 
 def test_with_code_appends_the_source_line(tmp_path):

@@ -11,6 +11,8 @@ projection of ``nodes`` and ``links`` already in graph.json.
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -372,8 +374,126 @@ def _direct_callers(
     return rows
 
 
+_JS_FAMILY = frozenset({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"})
+_COMMENT_START = ("#", "//", "/*", "*", "--")
+_TEXT_CAP = 8
+
+
+def _family(path: str) -> str:
+    suffix = Path(path).suffix.lower()
+    return ".js" if suffix in _JS_FAMILY else suffix
+
+
+def _grep(root: Path, pattern: str, files: set[str], suffixes: set[str] = frozenset()) -> list[tuple[str, int, str]]:
+    """(path, line, text) for each line of ``files`` matching ``pattern``.
+
+    Uses rg when it is on PATH, since a large repo has thousands of files;
+    otherwise reads the files itself.
+    """
+    rg = shutil.which("rg")
+    hits: list[tuple[str, int, str]] = []
+    if rg:
+        try:
+            proc = subprocess.run(
+                [rg, "-n", "--no-heading", "--no-messages", "--color=never",
+                 *(f"--glob=*{x}" for x in sorted(suffixes)), "-e", pattern, "."],
+                cwd=root, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError):
+            proc = None
+        if proc is not None and proc.returncode in (0, 1):
+            for row in proc.stdout.splitlines():
+                path, _, rest = row.partition(":")
+                number, _, text = rest.partition(":")
+                path = path.replace("\\", "/").removeprefix("./")
+                if path in files and number.isdigit():
+                    hits.append((path, int(number), text))
+            return hits
+    compiled = re.compile(pattern)
+    for path in sorted(files):
+        try:
+            text = (root / path).read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        hits.extend((path, n, line) for n, line in enumerate(text, 1) if compiled.search(line))
+    return hits
+
+
+def _text_calls(
+    index: _Index, root: Path | None, names: set[str], listed: set[str]
+) -> list[tuple[str, str]] | None:
+    """Call-shaped text matches of ``names`` that the graph output does not list.
+
+    This is the ``rg -n 'NAME('`` check an agent would run to confirm the
+    graph missed nothing: dynamic calls, callbacks, or a same-named function.
+    Only files of the defining language are scanned; definition and comment
+    lines, and calls the graph resolves to another same-named function, are
+    skipped. Returns ``None`` when no scan ran.
+    """
+    names = {n for n in names if re.fullmatch(r"[A-Za-z_]\w*", n or "")}
+    if not names or root is None:
+        return None
+    families: dict[str, set[str]] = {}
+    defs: set[tuple[str, int]] = set()
+    files: set[str] = set()
+    sites: set[str] = set()
+    for node in index.nodes.values():
+        path = str(node.get("source_file") or "").replace("\\", "/")
+        if not path:
+            continue
+        files.add(path)
+        name = _bare(str(node.get("label") or ""))
+        if name in names:
+            families.setdefault(name, set()).add(_family(path))
+            for link in index.incoming.get(node.get("id"), ()):
+                if link.get("relation") in _CALL_RELATIONS:
+                    sites.add(_site(index, link, str(link.get("source") or "")))
+            line = _line_no(node)
+            if line:
+                defs.add((path, int(line)))
+    alternation = "|".join(sorted(re.escape(n) for n in names))
+    wanted = set().union(*families.values()) if families else set()
+    suffixes = {Path(path).suffix.lower() for path in files if _family(path) in wanted} - {""}
+    hits = _grep(root, rf"\b(?:{alternation})\s*\(", files, suffixes)
+    call = re.compile(rf"(?<![\w$])({alternation})\s*\(")
+    out: list[tuple[str, str]] = []
+    for path, number, text in hits:
+        location = f"{path}:{number}"
+        stripped = text.lstrip()
+        if location in listed or location in sites or (path, number) in defs or stripped.startswith(_COMMENT_START):
+            continue
+        found = [m.group(1) for m in call.finditer(text)]
+        found = [n for n in found if _family(path) in families.get(n, {_family(path)})]
+        if found:
+            out.append((location, found[0]))
+    out.sort(key=lambda r: (_is_test_file(r[0]), _sort_key(r[0])))
+    return out
+
+
+def _text_lines(extra: list[tuple[str, str]] | None, names: str) -> list[str]:
+    """Footer for the text cross-check: agreement, or the unlisted matches.
+
+    Test files are counted, not listed, since tree output does not expand them.
+    """
+    if extra is None:
+        return []
+    tests = sum(_is_test_file(loc) for loc, _ in extra)
+    extra = [(loc, name) for loc, name in extra if not _is_test_file(loc)]
+    note = f" ({tests} more in test files)" if tests else ""
+    if not extra:
+        return [f"# rg agrees: no other {names} outside tests{note}, so no grep is needed"]
+    lines = [f"{loc}  text  {name}(" for loc, name in extra[:_TEXT_CAP]]
+    more = f", {len(extra) - _TEXT_CAP} not shown" if len(extra) > _TEXT_CAP else ""
+    return [
+        f"# rg finds {len(extra)} call(s) outside tests with no graph edge{more}{note}: "
+        "a dynamic call, a callback, or a same-named function; read the line to decide",
+        *lines,
+    ]
+
+
 def _caller_tree(
-    index: _Index, targets: set[str], member: str, root: Path | None, depth: int
+    index: _Index, targets: set[str], member: str, root: Path | None, depth: int,
+    names: set[str] | None = None,
 ) -> list[str]:
     """Callers, then their callers, indented one level per hop.
 
@@ -384,6 +504,8 @@ def _caller_tree(
     expanded: set[str] = set(targets)
 
     def walk(ids: set[str], name: str, level: int) -> None:
+        if names is not None:
+            names.add(name)
         rows = _direct_callers(index, ids, name, root)
         tests: dict[str, list[str]] = {}
         for location, _, _ in rows:
@@ -426,11 +548,14 @@ def callers_cmd(
         return refusal
     targets = set(resolved.ids)
     if depth > 1 and not files_only:
-        lines = _caller_tree(index, targets, member, root, depth)
+        walked: set[str] = set()
+        lines = _caller_tree(index, targets, member, root, depth, walked)
         if not lines:
             return TerseResult((f"no call edges for {name} in graph (try: rg -n '{member}\\(')",), EXIT_NOT_FOUND)
+        listed = {loc for line in lines for loc in _locations(line)}
+        extra = _text_calls(index, root, walked, listed)
         trailer = f"# {depth} hops of graph call edges, indented per hop; tests are not expanded"
-        return TerseResult((*_cap(lines, max(cap, 40), show_all), trailer))
+        return TerseResult((*_cap(lines, max(cap, 40), show_all), trailer, *_text_lines(extra, "call of these names")))
     rows = _direct_callers(index, targets, member, root)
     if not rows:
         return TerseResult((f"no call edges for {name} in graph (try: rg -n '{member}\\(')",), EXIT_NOT_FOUND)
@@ -438,8 +563,19 @@ def callers_cmd(
         paths = sorted(dict.fromkeys(location.rpartition(":")[0] or location for location, _, _ in rows))
         return TerseResult(_cap(paths, cap, show_all))
     lines = [f"{loc}  calls  {caller}" for loc, caller, _ in rows]
-    trailer = f"# graph call edges; for dynamic calls also: rg -n '{member}\\('"
-    return TerseResult((*_cap(lines, cap, show_all), trailer))
+    extra = _text_calls(index, root, {member}, {loc for loc, _, _ in rows})
+    if extra is None:
+        tail = (f"# graph call edges; for dynamic calls also: rg -n '{member}\\('",)
+    else:
+        tail = ("# graph call edges", *_text_lines(extra, f"{member}( call"))
+    return TerseResult((*_cap(lines, cap, show_all), *tail))
+
+
+def _locations(line: str) -> list[str]:
+    """The ``path:line`` of an output row; a folded test row gives one per line number."""
+    location = line.lstrip(" ~").split("  ", 1)[0]
+    path, _, numbers = location.rpartition(":")
+    return [f"{path}:{n}" for n in numbers.split(",")] if path else [location]
 
 
 def chain_cmd(data: dict, source: str, target: str) -> TerseResult:
@@ -635,6 +771,8 @@ _TEST_NAME = re.compile(r"(?:_test|\.test|\.spec|Test|Tests)\.\w+$")
 
 
 def _is_test_file(path: str) -> bool:
+    """Whether ``path`` (or a ``path:line`` location) is a test file."""
+    path = re.sub(r":[\d,]+$", "", path)
     parts = path.replace("\\", "/").split("/")
     name = parts[-1] if parts else path
     return (
@@ -738,6 +876,8 @@ def with_code(lines: tuple[str, ...], root: Path, member: str = "") -> tuple[str
         needle = callers_at.get(level - 1, member) if level else member
         if " -> " in body:
             needle = _member_of(body.split(" -> ")[-1])
+        elif "  text  " in body:
+            needle = body.rsplit("  text  ", 1)[1].rstrip("(")
         elif "  calls  " in body:
             callers_at[level] = _member_of(body.split("  calls  ", 1)[1])
         location = body.lstrip("~").split("  ", 1)[0]
