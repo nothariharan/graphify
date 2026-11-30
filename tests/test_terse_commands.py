@@ -413,11 +413,19 @@ def test_callers_depth_one_is_the_flat_listing(graph):
 
 def test_chain_prints_one_hop_per_line(graph):
     result = terse.chain_cmd(_deep(graph), "top", "prepare_request")
-    assert result.lines == (
+    assert result.lines[:3] == (
         "pkg/cli.py:6  top() -> consume()",
         "pkg/api.py:20  consume() -> Session.mount()",
         "pkg/models.py:14  Session.mount() -> prepare_request()",
     )
+
+
+def test_chain_ends_with_both_definitions(graph):
+    result = terse.chain_cmd(_deep(graph), "top", "prepare_request")
+    assert result.lines[3] == "# ends:"
+    assert result.lines[4].startswith("pkg/cli.py:5  ") and "top()" in result.lines[4]
+    assert "prepare_request()" in result.lines[5]
+    assert len(result.lines) == 6
 
 
 def test_chain_follows_call_direction_only(graph):
@@ -425,9 +433,23 @@ def test_chain_follows_call_direction_only(graph):
     assert result.exit_code == terse.EXIT_NOT_FOUND
 
 
-def test_chain_refuses_an_ambiguous_start(graph):
-    result = terse.chain_cmd(_two_sends(graph), "send", "merge_setting")
-    assert result.exit_code == terse.EXIT_AMBIGUOUS
+def test_chain_lets_the_path_pick_among_same_named_starts(graph):
+    graph = _two_sends(graph)
+    graph["links"].append(_link("m_send2", "fn_merge", "calls", "pkg/client.py", 10))
+    plain = terse.chain_cmd(graph, "Client.send", "merge_setting")
+    result = terse.chain_cmd(graph, "send", "merge_setting")
+    assert result.exit_code == 0
+    assert result.lines[: plain.lines.index("# ends:") + 3] == plain.lines
+    assert result.lines[-1].startswith("# send has 1 other definition(s)")
+
+
+def test_chain_prefers_a_start_outside_tests(graph):
+    graph = _two_sends(graph)
+    graph["links"].append(_link("m_send2", "fn_merge", "calls", "pkg/client.py", 10))
+    graph["nodes"].append(_node("t_send", "send()", "tests/test_send.py", 2, _callable=True))
+    graph["links"].append(_link("t_send", "fn_merge", "calls", "tests/test_send.py", 3))
+    result = terse.chain_cmd(graph, "send", "merge_setting")
+    assert result.lines[0].startswith("pkg/client.py:10  ")
 
 
 def test_run_cli_depth_and_chain(graph, tmp_path, capsys):

@@ -579,22 +579,52 @@ def _locations(line: str) -> list[str]:
 
 
 def chain_cmd(data: dict, source: str, target: str) -> TerseResult:
-    """Shortest caller -> callee path along call edges, one hop per line."""
+    """Shortest caller -> callee path along call edges, one hop per line, then both ends' definitions.
+
+    A name with several definitions does not stop the search: the path picks the definition, trying
+    definitions outside test files first, and the trailer says which one it started from.
+    """
     index = _Index(data)
-    ends: list[set[str]] = []
+    ends: list[list[str]] = []
     for name in (source, target):
         resolved = _resolve(index, name)
         if not resolved.ids or resolved.tier == "fuzzy":
             return _no_match(name, f"graphify def {name}")
-        if name == source and (refusal := _ambiguous(index, name, resolved)) is not None:
-            return refusal
-        ends.append(set(resolved.ids))
+        ends.append(list(resolved.ids))
     starts, goals = ends
+    in_code = [s for s in starts if not _is_test_file(str(index.nodes[s].get("source_file") or ""))]
+    found, back = "", {}
+    for pool in dict.fromkeys((tuple(in_code), tuple(starts))):
+        if pool:
+            found, back = _shortest(index, pool, set(goals))
+        if found:
+            break
+    if not found:
+        return TerseResult(
+            (f"no call path from {source} to {target} in graph (try: graphify callers {target} --depth 3)",),
+            EXIT_NOT_FOUND,
+        )
+    hops: list[str] = []
+    node = found
+    while node in back:
+        parent, link = back[node]
+        hops.append(f"{_site(index, link, parent)}  {index.display(parent)} -> {index.display(node)}")
+        node = parent
+    trailer = ["# ends:", _fmt_node(index, node), _fmt_node(index, found)]
+    for name, ids in ((source, starts), (target, goals)):
+        others = len({_fmt_node(index, i) for i in ids}) - 1
+        if others > 0:
+            member = _bare(name.rpartition(":")[2].rpartition(".")[2])
+            trailer.append(f"# {name} has {others} other definition(s); the path picked the one above (FILE:{member} for another)")
+    return TerseResult((*reversed(hops), *trailer))
+
+
+def _shortest(index: _Index, starts: tuple[str, ...], goals: set[str]) -> tuple[str, dict[str, tuple[str, dict]]]:
+    """Breadth-first search along call edges from every start at once; returns the first goal reached."""
     frontier = list(starts)
     back: dict[str, tuple[str, dict]] = {}
     seen = set(starts)
-    found = ""
-    while frontier and not found:
+    while frontier:
         nxt: list[str] = []
         for nid in frontier:
             for kid in [nid, *index.children(nid)]:
@@ -607,26 +637,10 @@ def chain_cmd(data: dict, source: str, target: str) -> TerseResult:
                     seen.add(tgt)
                     back[tgt] = (nid, link)
                     if tgt in goals:
-                        found = tgt
-                        break
+                        return tgt, back
                     nxt.append(tgt)
-                if found:
-                    break
-            if found:
-                break
         frontier = nxt
-    if not found:
-        return TerseResult(
-            (f"no call path from {source} to {target} in graph (try: graphify callers {target} --depth 3)",),
-            EXIT_NOT_FOUND,
-        )
-    hops: list[str] = []
-    node = found
-    while node in back:
-        parent, link = back[node]
-        hops.append(f"{_site(index, link, parent)}  {index.display(parent)} -> {index.display(node)}")
-        node = parent
-    return TerseResult(tuple(reversed(hops)))
+    return "", back
 
 
 def callees_cmd(
